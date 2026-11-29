@@ -96,6 +96,7 @@ export class MediaPipeline {
   #fixedTimestampStep = MLOW_WASM_RTP_TIMESTAMP_STEP_48K;
   #nextSendAt = 0;
   #paceTimer: ReturnType<typeof setTimeout> | null = null;
+  #replayTimer: ReturnType<typeof setTimeout> | null = null;
   static readonly PACE_PREBUFFER_FRAMES = 1;
   static readonly PACE_MAX_QUEUE_FRAMES = 10000;
   #pacerStarted = false;
@@ -157,6 +158,11 @@ export class MediaPipeline {
     if (this.#stopped) throw new Error("MediaPipeline already stopped");
     this.#started = true;
     await this.receiver.start();
+    if (this.#stopped) {
+      // The receiver may have completed its asynchronous startup after stop().
+      this.receiver.stop();
+      throw new Error("MediaPipeline stopped during startup");
+    }
 
     const replayPath = process.env.CALL_REPLAY_OPUS_PATH;
     if (replayPath) {
@@ -197,7 +203,10 @@ export class MediaPipeline {
       }
       this.#opusQueue.push(f);
       this.#maybeStartPacer();
-      setTimeout(feed, this.#paceIntervalMs);
+      this.#replayTimer = setTimeout(() => {
+        this.#replayTimer = null;
+        feed();
+      }, this.#paceIntervalMs);
     };
     feed();
   }
@@ -206,6 +215,10 @@ export class MediaPipeline {
     if (this.#stopped) return;
     this.#stopped = true;
     this.#started = false;
+    if (this.#replayTimer !== null) {
+      clearTimeout(this.#replayTimer);
+      this.#replayTimer = null;
+    }
     if (this.#paceTimer !== null) {
       clearTimeout(this.#paceTimer);
       this.#paceTimer = null;
