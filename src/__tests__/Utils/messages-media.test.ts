@@ -735,6 +735,22 @@ describe('getHttpStream', () => {
 		})
 	})
 
+	it.each([404, 413])('cancels rejected HTTP response bodies (%i)', async status => {
+		let cancelled = 0
+		const body = new ReadableStream({
+			cancel() {
+				cancelled += 1
+			}
+		})
+		globalThis.fetch = jest.fn(async () =>
+			status === 404 ? new Response(body, { status }) : new Response(body, { headers: { 'content-length': '2048' } })
+		)
+		await expect(getHttpStream('https://example.com/rejected', { maxContentLength: 1024 })).rejects.toMatchObject({
+			output: { statusCode: status }
+		})
+		expect(cancelled).toBe(1)
+	})
+
 	it('aborts a chunked body that exceeds the cap mid-stream', async () => {
 		globalThis.fetch = jest.fn(async () =>
 			fakeResponse(Readable.from([Buffer.alloc(600), Buffer.alloc(600), Buffer.alloc(600)]))

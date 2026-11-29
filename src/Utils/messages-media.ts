@@ -559,12 +559,25 @@ export const getHttpStream = async (url: string | URL, options: HttpStreamOption
 		callerSignal?.removeEventListener('abort', onCallerAbort)
 	}
 
+	const cancelResponseBody = () => {
+		// Stop the transport immediately on early rejection. Cancellation is
+		// initiated without waiting on a potentially stalled underlying stream.
+		controller.abort()
+		if (response.body instanceof Readable) {
+			response.body.destroy()
+		} else if (response.body) {
+			void response.body.cancel().catch(() => {})
+		}
+	}
+
 	if (!response.ok) {
+		cancelResponseBody()
 		throw new Boom(`Failed to fetch stream from ${url}`, { statusCode: response.status, data: { url } })
 	}
 
 	const declaredLength = Number(response.headers.get('content-length'))
 	if (Number.isFinite(maxContentLength) && Number.isFinite(declaredLength) && declaredLength > maxContentLength) {
+		cancelResponseBody()
 		throw new Boom(`content length ${declaredLength} exceeds max ${maxContentLength} when fetching \"${url}\"`, {
 			statusCode: 413,
 			data: { url, maxContentLength }
