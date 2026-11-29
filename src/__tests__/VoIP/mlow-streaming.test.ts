@@ -44,7 +44,15 @@ describe('MLow streaming sender', () => {
 
 	it('starts before the source ends, splits frames, and stops the child', async () => {
 		const packets: Uint8Array[] = []
-		const sender = new MlowWasmRtpSender({ source: 'lavfi:sine', onPacket: p => packets.push(p.packet) }, runtime)
+		const sender = new MlowWasmRtpSender(
+			{
+				source: 'lavfi:sine',
+				onPacket: p => {
+					packets.push(p.packet)
+				}
+			},
+			runtime
+		)
 		const start = sender.start()
 		void start.catch(() => {})
 		await tick()
@@ -62,7 +70,15 @@ describe('MLow streaming sender', () => {
 
 	it('paces buffered PCM and stops without sending queued frames', async () => {
 		const packets: Uint8Array[] = []
-		const sender = new MlowWasmRtpSender({ source: 'file', onPacket: p => packets.push(p.packet) }, runtime)
+		const sender = new MlowWasmRtpSender(
+			{
+				source: 'file',
+				onPacket: p => {
+					packets.push(p.packet)
+				}
+			},
+			runtime
+		)
 		const start = sender.start()
 		void start.catch(() => {})
 		await tick()
@@ -72,6 +88,19 @@ describe('MLow streaming sender', () => {
 		sender.stop()
 		await new Promise(resolve => setTimeout(resolve, 80))
 		expect(packets).toHaveLength(1)
+	})
+
+	it('cancels startup when the downstream packet callback never resolves', async () => {
+		const sender = new MlowWasmRtpSender({ source: 'file', onPacket: () => new Promise<void>(() => {}) }, runtime)
+		const start = sender.start()
+		const rejection = expect(start).rejects.toThrow('MLow sender stopped')
+		await tick()
+		children[0]!.stdout.write(Buffer.alloc(3840))
+		await tick()
+		sender.stop()
+		await rejection
+		await tick()
+		expect(free).toHaveBeenCalledTimes(1)
 	})
 
 	it('escalates to SIGKILL if the decoder ignores SIGTERM', async () => {
@@ -111,7 +140,15 @@ describe('MLow streaming sender', () => {
 
 	it('pads a short final frame and repeats a finite source without caching it', async () => {
 		const packets: Uint8Array[] = []
-		const sender = new MlowWasmRtpSender({ source: 'file', onPacket: p => packets.push(p.packet) }, runtime)
+		const sender = new MlowWasmRtpSender(
+			{
+				source: 'file',
+				onPacket: p => {
+					packets.push(p.packet)
+				}
+			},
+			runtime
+		)
 		const start = sender.start()
 		void start.catch(() => {})
 		await tick()

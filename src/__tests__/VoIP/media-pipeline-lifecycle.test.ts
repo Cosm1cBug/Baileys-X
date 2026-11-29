@@ -77,6 +77,24 @@ describe('media pipeline lifecycle', () => {
 		jest.useRealTimers()
 	})
 
+	it('shares an in-flight startup with concurrent callers', async () => {
+		let finish!: () => void
+		receiverStart.mockImplementation(
+			() =>
+				new Promise(resolve => {
+					finish = resolve
+				})
+		)
+		const pipeline = makePipeline()
+		const first = pipeline.start()
+		const second = pipeline.start()
+		expect(second).toBe(first)
+		finish()
+		await Promise.all([first, second])
+		expect(receiverStart).toHaveBeenCalledTimes(1)
+		pipeline.stop()
+	})
+
 	it('stops a receiver that finishes starting after the pipeline was stopped', async () => {
 		let finish!: () => void
 		receiverStart.mockImplementation(
@@ -108,6 +126,15 @@ describe('media pipeline lifecycle', () => {
 		process.env.CALL_REPLAY_OPUS_PATH = path
 		const pipeline = makePipeline()
 		await expect(pipeline.start()).rejects.toThrow('Invalid VoIP replay frame')
+		expect(receiverStop).toHaveBeenCalledTimes(1)
+	})
+
+	it('rejects replay files with too many frames', async () => {
+		const path = join(dir, 'too-many.jsonl')
+		writeFileSync(path, '{"hex":"aa"}\n'.repeat(10001))
+		process.env.CALL_REPLAY_OPUS_PATH = path
+		const pipeline = makePipeline()
+		await expect(pipeline.start()).rejects.toThrow('10000 frame limit')
 		expect(receiverStop).toHaveBeenCalledTimes(1)
 	})
 

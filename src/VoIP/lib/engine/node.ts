@@ -67,7 +67,9 @@ export class WhatsAppVoipNode {
   #relayControllers: RelayController[] = [];
   #mediaPipeline: MediaPipeline | null = null;
   #mediaGeneration = 0;
+  #relayGeneration = 0;
   #audioSendError: string | null = null;
+  #audioReceiveError: string | null = null;
   #streamSubscriptions: RelayStreamSubscriptionEntry[] = [];
   #rtpStats = { sent: 0, received: 0, rtcpSent: 0, rtcpReceived: 0, octetsSent: 0, octetsReceived: 0 };
   #engineSendCallback: ((data: Uint8Array, ip: string, port: number) => unknown) | null = null;
@@ -105,16 +107,21 @@ export class WhatsAppVoipNode {
       engineSendCallback: this.#engineSendCallback,
       callbacks: { onAudioPlaybackData: this.#callbacks?.onAudioPlaybackData },
       isMediaCurrent: () => generation === this.#mediaGeneration,
+      activateRelayGeneration: () => {
+        const relayGeneration = ++this.#relayGeneration;
+        return () => generation === this.#mediaGeneration && relayGeneration === this.#relayGeneration;
+      },
       onMediaPipelineCreated: (p) => {
-        if (generation === this.#mediaGeneration) { this.#mediaPipeline = p; this.#audioSendError = null; }
+        if (generation === this.#mediaGeneration) { this.#mediaPipeline = p; this.#audioSendError = null; this.#audioReceiveError = null; }
       },
       onMediaPipelineFailed: (p, error) => {
         if (this.#mediaPipeline === p) {
           this.#mediaPipeline = null;
-          this.#audioSendError = error instanceof Error ? error.message : String(error);
+          if (!this.#audioReceiveError) this.#audioSendError = error instanceof Error ? error.message : String(error);
         }
       },
       onAudioSendError: (error) => { if (generation === this.#mediaGeneration) this.#audioSendError = error.message; },
+      onAudioReceiveError: (error) => { if (generation === this.#mediaGeneration) this.#audioReceiveError = error.message; },
       log: this.#log,
     };
   }
@@ -202,6 +209,7 @@ export class WhatsAppVoipNode {
     return {
       rtpSent: this.#rtpStats.sent, rtpReceived: this.#rtpStats.received, rtcpSent: this.#rtpStats.rtcpSent, rtcpReceived: this.#rtpStats.rtcpReceived, octetsSent: this.#rtpStats.octetsSent, octetsReceived: this.#rtpStats.octetsReceived,
       audioSendError: this.#audioSendError,
+      audioReceiveError: this.#audioReceiveError,
       lastRtt: null as number | null,
       relayControllerStates: this.#relayControllers.map((c) => { const s = c.getStats(); return { id: c.id, state: s.state, allocateAttempts: s.allocateAttempts, bindAttempts: s.bindAttempts, pingAttempts: s.pingAttempts, keepaliveAttempts: s.keepaliveAttempts }; }),
     };
@@ -209,6 +217,7 @@ export class WhatsAppVoipNode {
 
   #doResetMedia(reason = "reset") {
     this.#mediaGeneration++;
+    this.#relayGeneration++;
     if (this.#mediaPipeline) { try { this.#mediaPipeline.stop(); } catch {} this.#mediaPipeline = null; }
     const ctx = this.#relayCtx();
     disposeControllers(ctx);

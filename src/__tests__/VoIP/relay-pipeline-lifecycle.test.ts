@@ -49,6 +49,13 @@ describe('relay media startup ownership', () => {
 		expect(ctx.mediaPipeline).toBeNull()
 	})
 
+	it('does not start a pipeline from a replaced controller generation', async () => {
+		const ctx = { ...makeContext(() => true), isRelayCurrent: () => false }
+		await startPipeline(ctx as never, controller)
+		expect(start).not.toHaveBeenCalled()
+		expect(ctx.onMediaPipelineCreated).not.toHaveBeenCalled()
+	})
+
 	it('does not start a pipeline from a stale relay context', async () => {
 		const ctx = makeContext(() => false)
 		await startPipeline(ctx as never, controller)

@@ -33,7 +33,7 @@ export interface MlowWasmSenderOptions {
   ssrc?: number;
   bitrateBps?: number;
   audioFilter?: string;
-  onPacket: (packet: { kind: "rtp" | "rtcp"; packet: Uint8Array }) => void;
+  onPacket: (packet: { kind: "rtp" | "rtcp"; packet: Uint8Array }) => void | Promise<void>;
   ffmpegPath?: string;
   onError?: (error: Error) => void;
 }
@@ -55,7 +55,7 @@ export class MlowWasmRtpSender {
   #ssrc: number;
   #bitrateBps: number;
   #audioFilter: string;
-  #onPacket: (packet: { kind: "rtp" | "rtcp"; packet: Uint8Array }) => void;
+  #onPacket: (packet: { kind: "rtp" | "rtcp"; packet: Uint8Array }) => void | Promise<void>;
   #source: string;
 
   #session: { abort: AbortController; child: ChildProcess | null } | null = null;
@@ -123,7 +123,7 @@ export class MlowWasmRtpSender {
     }
   }
 
-  #emitFrame(mlow: Uint8Array): void {
+  async #emitFrame(mlow: Uint8Array, signal: AbortSignal): Promise<void> {
     const pkt = new Uint8Array(12 + mlow.length);
 
     pkt[0] = 0x80;
@@ -147,7 +147,17 @@ export class MlowWasmRtpSender {
     this.#seq = (this.#seq + 1) & 0xffff;
     this.#timestamp = (this.#timestamp + MLOW_TIMESTAMP_STEP_48K) >>> 0;
 
-    this.#onPacket({ kind: "rtp", packet: pkt });
+    signal.throwIfAborted();
+    const delivered = Promise.resolve(this.#onPacket({ kind: "rtp", packet: pkt }));
+    await new Promise<void>((resolve, reject) => {
+      const abort = () => { signal.removeEventListener("abort", abort); reject(signal.reason); };
+      signal.addEventListener("abort", abort, { once: true });
+      if (signal.aborted) abort();
+      delivered.then(
+        () => { signal.removeEventListener("abort", abort); resolve(); },
+        (error: unknown) => { signal.removeEventListener("abort", abort); reject(error); },
+      );
+    });
   }
 
   async #decodePass(
@@ -197,7 +207,8 @@ export class MlowWasmRtpSender {
       for (let i = 0; i < samples.length; i++) samples[i] = pending.readFloatLE(i * 4);
       const encoded = encoder.encodeFloat(samples);
       if (!encoded || encoded.length === 0) throw new Error("MLow WASM encoder produced an empty frame");
-      this.#emitFrame(encoded);
+      await this.#emitFrame(encoded, signal);
+      signal.throwIfAborted();
       frames++;
       ready();
       nextFrameAt = performance.now() + MLOW_FRAME_MS;

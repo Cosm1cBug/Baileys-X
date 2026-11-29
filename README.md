@@ -1689,11 +1689,13 @@ manually. Everything is also exported individually from
 Outgoing audio is decoded incrementally and paced rather than buffering the entire
 source. A finite source is reopened and decoded again when it ends; device and
 network inputs must therefore tolerate reopening. Sender failures are available
-as `calling.voip.getMediaStats().audioSendError` and through `onLog`. The
-optional diagnostic `CALL_REPLAY_OPUS_PATH` file is limited to 8 MiB and fails
-explicitly if larger. The existing outgoing packet queue can still drop frames
-when full; this does not provide complete VoIP resource protection. These paths
-have not been verified with a live WhatsApp call.
+as `calling.voip.getMediaStats().audioSendError` and through `onLog`; receiver
+failures are similarly available as `audioReceiveError`. The outgoing queue holds
+at most 50 frames of at most 64 KiB each; the producer waits for space instead
+of dropping queued frames. Stopping a call cancels pending and queued audio.
+The optional diagnostic `CALL_REPLAY_OPUS_PATH` file is limited to 8 MiB and
+10,000 frames and fails explicitly if either limit is exceeded. These limits do not guarantee low latency or cover
+all possible loss, and the paths have not been verified with a live WhatsApp call.
 
 ### Incoming calls
 
