@@ -1,22 +1,19 @@
 import type { WAMediaUploadFunction, WAUrlInfo } from '../Types'
 import type { ILogger } from './logger'
 import { prepareWAMessageMedia } from './messages'
-import { extractImageThumb, getHttpStream } from './messages-media'
+import { extractImageThumb } from './messages-media'
+import { safeLinkPreviewFetch } from './safe-link-preview-fetch'
 
 const THUMBNAIL_WIDTH_PX = 192
-
-/** Fetches an image and generates a thumbnail for it */
-const getCompressedJpegThumbnail = async (url: string, { thumbnailWidth, fetchOpts }: URLGenerationOptions) => {
-	const stream = await getHttpStream(url, fetchOpts)
-	const result = await extractImageThumb(stream, thumbnailWidth)
-	return result
-}
+const MAX_PAGE_BYTES = 2 * 1024 * 1024
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024
 
 export type URLGenerationOptions = {
 	thumbnailWidth: number
 	fetchOpts: {
-		/** Timeout in ms */
+		/** Overall deadline for each preview page or image fetch in ms (maximum 30 seconds). */
 		timeout: number
+		/** Proxy fetches cannot currently be protected by the preview address policy. */
 		proxyUrl?: string
 		headers?: HeadersInit
 	}
@@ -24,12 +21,7 @@ export type URLGenerationOptions = {
 	logger?: ILogger
 }
 
-/**
- * Given a piece of text, checks for any URL present, generates link preview for the same and returns it
- * Return undefined if the fetch failed or no URL was found
- * @param text first matched URL in text
- * @returns the URL info required to generate link preview
- */
+/** Fetches and parses a URL preview. Untrusted page and image URLs use the guarded transport. */
 export const getUrlInfo = async (
 	text: string,
 	opts: URLGenerationOptions = {
@@ -37,77 +29,54 @@ export const getUrlInfo = async (
 		fetchOpts: { timeout: 3000 }
 	}
 ): Promise<WAUrlInfo | undefined> => {
-	try {
-		// retries
-		let retries = 0
-		const maxRetry = 5
+	if (opts.fetchOpts.proxyUrl) throw new Error('Link preview proxies are not supported by the secure transport')
+	const { getPreviewFromContent } = await import('link-preview-js')
+	let previewLink = text
+	if (!text.startsWith('https://') && !text.startsWith('http://')) previewLink = 'https://' + previewLink
+	const page = await safeLinkPreviewFetch(previewLink, {
+		timeoutMs: opts.fetchOpts.timeout,
+		maxBytes: MAX_PAGE_BYTES,
+		headers: opts.fetchOpts.headers
+	})
+	const headers: Record<string, string> = {}
+	for (const [key, value] of Object.entries(page.headers)) {
+		if (typeof value === 'string') headers[key] = value
+		else if (Array.isArray(value)) headers[key] = value.join(', ')
+	}
 
-		const { getLinkPreview } = await import('link-preview-js')
-		let previewLink = text
-		if (!text.startsWith('https://') && !text.startsWith('http://')) {
-			previewLink = 'https://' + previewLink
-		}
+	const info = await getPreviewFromContent({ url: page.url, headers, data: page.body.toString('utf8') })
+	if (!info || !('title' in info) || !info.title) return undefined
+	const [image] = info.images
+	const urlInfo: WAUrlInfo = {
+		'canonical-url': info.url,
+		'matched-text': text,
+		title: info.title,
+		description: info.description
+	}
 
-		const info = await getLinkPreview(previewLink, {
-			...opts.fetchOpts,
-			followRedirects: 'follow',
-			handleRedirects: (baseURL: string, forwardedURL: string) => {
-				const urlObj = new URL(baseURL)
-				const forwardedURLObj = new URL(forwardedURL)
-				if (retries >= maxRetry) {
-					return false
-				}
-
-				if (
-					forwardedURLObj.hostname === urlObj.hostname ||
-					forwardedURLObj.hostname === 'www.' + urlObj.hostname ||
-					'www.' + forwardedURLObj.hostname === urlObj.hostname
-				) {
-					retries += 1
-					return true
-				} else {
-					return false
-				}
-			},
-			headers: opts.fetchOpts?.headers as {}
-		})
-		if (info && 'title' in info && info.title) {
-			const [image] = info.images
-
-			const urlInfo: WAUrlInfo = {
-				'canonical-url': info.url,
-				'matched-text': text,
-				title: info.title,
-				description: info.description,
-				originalThumbnailUrl: image
-			}
-
+	if (image) {
+		try {
+			// Do not forward page credentials to a potentially unrelated image host.
+			const imageData = await safeLinkPreviewFetch(image, {
+				timeoutMs: opts.fetchOpts.timeout,
+				maxBytes: MAX_IMAGE_BYTES
+			})
+			urlInfo.originalThumbnailUrl = imageData.url
 			if (opts.uploadImage) {
 				const { imageMessage } = await prepareWAMessageMedia(
-					{ image: { url: image! } },
-					{
-						upload: opts.uploadImage,
-						mediaTypeOverride: 'thumbnail-link',
-						options: opts.fetchOpts
-					}
+					{ image: imageData.body },
+					{ upload: opts.uploadImage, mediaTypeOverride: 'thumbnail-link' }
 				)
 				urlInfo.jpegThumbnail = imageMessage?.jpegThumbnail ? Buffer.from(imageMessage.jpegThumbnail) : undefined
 				urlInfo.highQualityThumbnail = imageMessage || undefined
 			} else {
-				try {
-					const thumbnail = image ? (await getCompressedJpegThumbnail(image, opts)).buffer : undefined
-					// an empty buffer means no image library was available
-					urlInfo.jpegThumbnail = thumbnail?.length ? thumbnail : undefined
-				} catch (error: any) {
-					opts.logger?.debug({ err: error.stack, url: previewLink }, 'error in generating thumbnail')
-				}
+				const thumbnail = (await extractImageThumb(imageData.body, opts.thumbnailWidth)).buffer
+				urlInfo.jpegThumbnail = thumbnail.length ? thumbnail : undefined
 			}
-
-			return urlInfo
-		}
-	} catch (error: any) {
-		if (!error.message.includes('receive a valid')) {
-			throw error
+		} catch (error: any) {
+			opts.logger?.debug({ err: error.stack }, 'error in generating thumbnail')
 		}
 	}
+
+	return urlInfo
 }
