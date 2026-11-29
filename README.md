@@ -1162,7 +1162,11 @@ await sock.sendMessage(
 1. By default, wa does not have link generation when sent from the web
 2. Baileys has a function to generate the content for these link previews
 3. To enable this function's usage, add `link-preview-js` as a dependency to your project with `yarn add link-preview-js`
-4. Send a link:
+4. Link-preview page and image fetches use a guarded transport: they reject private and special-purpose addresses, revalidate DNS at connection time and redirects, limit response sizes, and enforce a deadline. Nonstandard ports, HTTPS-to-HTTP redirects and preview `proxyUrl` are not supported. Only `accept`, `accept-language` and `user-agent` custom headers are forwarded to the page; image requests receive none of those custom headers. An unsafe or unavailable image is omitted. This protection applies to built-in link previews, not arbitrary media URLs or custom `getUrlInfo` implementations.
+
+The guarded preview approach is based on ideas from [velowa](https://github.com/7ucg/velowa) by Baron, under the [velowa License](https://github.com/7ucg/velowa/blob/142ea2abcde7ffc37a3f3613b7ddfdf178c3a38f/LICENSE).
+
+5. Send a link:
 ```ts
 await sock.sendMessage(
     jid,
