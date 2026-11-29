@@ -1,5 +1,5 @@
 import { jest } from '@jest/globals'
-import { createCipheriv, randomBytes } from 'crypto'
+import { createCipheriv, createHash, createHmac, randomBytes } from 'crypto'
 import { existsSync } from 'fs'
 import { mkdtemp, readFile, rm, writeFile } from 'fs/promises'
 import { createRequire } from 'module'
@@ -195,13 +195,21 @@ describe('downloadAndSaveMediaMessage', () => {
 
 	const makeImageMessage = async (plaintext: Buffer) => {
 		const mediaKey = randomBytes(32)
-		const { cipherKey, iv } = await getMediaKeys(mediaKey, 'image')
+		const { cipherKey, iv, macKey } = await getMediaKeys(mediaKey, 'image')
 		const cipher = createCipheriv('aes-256-cbc', cipherKey, iv)
-		const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()])
+		const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()])
+		const mac = createHmac('sha256', macKey!).update(iv).update(ciphertext).digest().subarray(0, 10)
+		const encrypted = Buffer.concat([ciphertext, mac])
 		const message = {
 			key: { remoteJid: '1234567890@s.whatsapp.net', id: 'MEDIA-1' },
 			message: {
-				imageMessage: { url: 'https://mmg.whatsapp.net/media', mediaKey, mimetype: 'image/jpeg' }
+				imageMessage: {
+					url: 'https://mmg.whatsapp.net/media',
+					mediaKey,
+					mimetype: 'image/jpeg',
+					fileSha256: createHash('sha256').update(plaintext).digest(),
+					fileEncSha256: createHash('sha256').update(encrypted).digest()
+				}
 			}
 		} as unknown as WAMessage
 
@@ -228,6 +236,15 @@ describe('downloadAndSaveMediaMessage', () => {
 
 		expect(written).toBe(join(dir, 'photo.bin'))
 		await expect(readFile(written)).resolves.toEqual(plaintext)
+	})
+
+	it('rejects a message with a wrong plaintext hash without retaining the output file', async () => {
+		const { encrypted, message } = await makeImageMessage(Buffer.from('valid ciphertext'))
+		message.message!.imageMessage!.fileSha256 = Buffer.alloc(32)
+		globalThis.fetch = async () => new Response(encrypted)
+		const target = join(dir, 'bad-hash')
+		await expect(downloadAndSaveMediaMessage(message, target)).rejects.toThrow('Plaintext media hash mismatch')
+		expect(existsSync(target + '.jpeg')).toBe(false)
 	})
 
 	it('removes the partial file when decryption fails mid-download', async () => {

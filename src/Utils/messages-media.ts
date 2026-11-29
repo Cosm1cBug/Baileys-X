@@ -34,6 +34,7 @@ import { type BinaryNode, getBinaryNodeChild, getBinaryNodeChildBuffer, jidNorma
 import { aesDecryptGCM, aesEncryptGCM, hkdf } from './crypto'
 import { generateMessageIDV2 } from './generics'
 import type { ILogger } from './logger'
+import { verifiedMediaDownload } from './verified-media-download'
 
 const getTmpFilesDirectory = () => tmpdir()
 
@@ -558,12 +559,25 @@ export const getHttpStream = async (url: string | URL, options: HttpStreamOption
 		callerSignal?.removeEventListener('abort', onCallerAbort)
 	}
 
+	const cancelResponseBody = () => {
+		// Stop the transport immediately on early rejection. Cancellation is
+		// initiated without waiting on a potentially stalled underlying stream.
+		controller.abort()
+		if (response.body instanceof Readable) {
+			response.body.destroy()
+		} else if (response.body) {
+			void response.body.cancel().catch(() => {})
+		}
+	}
+
 	if (!response.ok) {
+		cancelResponseBody()
 		throw new Boom(`Failed to fetch stream from ${url}`, { statusCode: response.status, data: { url } })
 	}
 
 	const declaredLength = Number(response.headers.get('content-length'))
 	if (Number.isFinite(maxContentLength) && Number.isFinite(declaredLength) && declaredLength > maxContentLength) {
+		cancelResponseBody()
 		throw new Boom(`content length ${declaredLength} exceeds max ${maxContentLength} when fetching \"${url}\"`, {
 			statusCode: 413,
 			data: { url, maxContentLength }
@@ -728,18 +742,16 @@ export const encryptedStream = async (
 
 export const DEF_MEDIA_HOST = 'mmg.whatsapp.net'
 
-const AES_CHUNK_SIZE = 16
-
-const toSmallestChunkSize = (num: number) => {
-	return Math.floor(num / AES_CHUNK_SIZE) * AES_CHUNK_SIZE
-}
-
 export type MediaDownloadOptions = {
 	startByte?: number
 	endByte?: number
 	options?: RequestInit
 	/** Optional media host override; falls back to DEF_MEDIA_HOST when not provided. */
 	host?: string
+	/** Maximum bytes reserved for one encrypted download (at most 512 MiB). */
+	maxVerifiedMediaBytes?: number
+	/** Overall body verification and delivery timeout (at most ten minutes). */
+	verifiedMediaTimeoutMs?: number
 }
 
 export const getUrlFromDirectPath = (directPath: string, host: string = DEF_MEDIA_HOST) =>
@@ -755,7 +767,7 @@ const extractHost = (url: string | null | undefined): string | undefined => {
 }
 
 export const downloadContentFromMessage = async (
-	{ mediaKey, directPath, url }: DownloadableMessage,
+	{ mediaKey, directPath, url, fileSha256, fileEncSha256 }: DownloadableMessage,
 	type: MediaType,
 	opts: MediaDownloadOptions = {}
 ) => {
@@ -770,123 +782,37 @@ export const downloadContentFromMessage = async (
 
 	const keys = await getMediaKeys(mediaKey, type)
 
-	return downloadEncryptedContent(downloadUrl, keys, opts)
+	return downloadEncryptedContent(downloadUrl, keys, opts, { fileSha256, fileEncSha256 })
 }
 
-/**
- * Decrypts and downloads an AES256-CBC encrypted file given the keys.
- * Assumes the SHA256 of the plaintext is appended to the end of the ciphertext
- * */
+/** Downloads and authenticates the entire encrypted object before releasing plaintext.
+ * Byte ranges are selected only after the full object has been verified.
+ */
 export const downloadEncryptedContent = async (
 	downloadUrl: string,
-	{ cipherKey, iv }: MediaDecryptionKeyInfo,
-	{ startByte, endByte, options }: MediaDownloadOptions = {}
+	keys: MediaDecryptionKeyInfo,
+	{ startByte, endByte, options, maxVerifiedMediaBytes, verifiedMediaTimeoutMs }: MediaDownloadOptions = {},
+	hashes: { fileSha256?: Uint8Array | null; fileEncSha256?: Uint8Array | null } = {}
 ) => {
-	let bytesFetched = 0
-	let startChunk = 0
-	let firstBlockIsIV = false
-	// if a start byte is specified -- then we need to fetch the previous chunk as that will form the IV
-	if (startByte) {
-		const chunk = toSmallestChunkSize(startByte || 0)
-		if (chunk) {
-			startChunk = chunk - AES_CHUNK_SIZE
-			bytesFetched = chunk
-
-			firstBlockIsIV = true
-		}
+	if (!keys.macKey) throw new Error('Media MAC key is required for verified downloads')
+	const headers = new Headers(options?.headers)
+	// A partial ciphertext response cannot authenticate the entire object.
+	headers.delete('range')
+	headers.set('Origin', DEFAULT_ORIGIN)
+	const source = await getHttpStream(downloadUrl, { ...options, headers })
+	try {
+		return verifiedMediaDownload(source, keys, {
+			startByte,
+			endByte,
+			maxBytes: maxVerifiedMediaBytes,
+			timeoutMs: verifiedMediaTimeoutMs,
+			signal: options?.signal,
+			...hashes
+		})
+	} catch (error) {
+		source.destroy()
+		throw error
 	}
-
-	const endChunk = endByte ? toSmallestChunkSize(endByte || 0) + AES_CHUNK_SIZE : undefined
-
-	const headersInit = options?.headers ? options.headers : undefined
-	const headers: Record<string, string> = {
-		...(headersInit
-			? Array.isArray(headersInit)
-				? Object.fromEntries(headersInit)
-				: (headersInit as Record<string, string>)
-			: {}),
-		Origin: DEFAULT_ORIGIN
-	}
-	if (startChunk || endChunk) {
-		headers.Range = `bytes=${startChunk}-`
-		if (endChunk) {
-			headers.Range += endChunk
-		}
-	}
-
-	// download the message
-	const fetched = await getHttpStream(downloadUrl, {
-		...(options || {}),
-		headers
-	})
-
-	let remainingBytes = Buffer.from([])
-
-	let aes: Crypto.Decipher
-
-	const pushBytes = (bytes: Buffer, push: (bytes: Buffer) => void) => {
-		if (startByte || endByte) {
-			const start = bytesFetched >= startByte! ? undefined : Math.max(startByte! - bytesFetched, 0)
-			const end = bytesFetched + bytes.length < endByte! ? undefined : Math.max(endByte! - bytesFetched, 0)
-
-			push(bytes.slice(start, end))
-
-			bytesFetched += bytes.length
-		} else {
-			push(bytes)
-		}
-	}
-
-	const output = new Transform({
-		transform(chunk, _, callback) {
-			let data = remainingBytes.length ? Buffer.concat([remainingBytes, chunk]) : chunk
-
-			const decryptLength = toSmallestChunkSize(data.length)
-			remainingBytes = data.slice(decryptLength)
-			data = data.slice(0, decryptLength)
-
-			if (!aes) {
-				let ivValue = iv
-				if (firstBlockIsIV) {
-					ivValue = data.slice(0, AES_CHUNK_SIZE)
-					data = data.slice(AES_CHUNK_SIZE)
-				}
-
-				aes = Crypto.createDecipheriv('aes-256-cbc', cipherKey, ivValue)
-				// if an end byte that is not EOF is specified
-				// stop auto padding (PKCS7) -- otherwise throws an error for decryption
-				if (endByte) {
-					aes.setAutoPadding(false)
-				}
-			}
-
-			try {
-				pushBytes(aes.update(data), b => this.push(b))
-				callback()
-			} catch (error: any) {
-				callback(error)
-			}
-		},
-		final(callback) {
-			try {
-				pushBytes(aes.final(), b => this.push(b))
-				callback()
-			} catch (error: any) {
-				callback(error)
-			}
-		}
-	})
-
-	// Readable.pipe() does not forward source errors to the destination. Use
-	// pipeline so transport and decrypt failures tear down the entire chain and
-	// remain observable through the returned transform.
-	pipeline(fetched, output, error => {
-		if (error && !output.destroyed) {
-			output.destroy(error)
-		}
-	})
-
-	return output
 }
 
 export function extensionForMediaMessage(message: WAMessageContent) {
