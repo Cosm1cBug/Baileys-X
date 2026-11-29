@@ -66,6 +66,8 @@ export class WhatsAppVoipNode {
   #mediaBridge: RelayMediaBridge | null = null;
   #relayControllers: RelayController[] = [];
   #mediaPipeline: MediaPipeline | null = null;
+  #mediaGeneration = 0;
+  #audioSendError: string | null = null;
   #streamSubscriptions: RelayStreamSubscriptionEntry[] = [];
   #rtpStats = { sent: 0, received: 0, rtcpSent: 0, rtcpReceived: 0, octetsSent: 0, octetsReceived: 0 };
   #engineSendCallback: ((data: Uint8Array, ip: string, port: number) => unknown) | null = null;
@@ -91,6 +93,7 @@ export class WhatsAppVoipNode {
   #ensureInit() { if (!this.#initialized) throw new Error("WhatsAppVoipNode not initialized"); }
 
   #relayCtx(): RelaySetupCtx {
+    const generation = this.#mediaGeneration;
     return {
       e2eCallKey: this.#e2eCallKey, e2eRawE2E: this.#e2eRawE2E, e2eSelfLid: this.#e2eSelfLid,
       e2ePeerLid: this.#e2ePeerLid, e2eExpectedPeerSsrcs: this.#e2eExpectedPeerSsrcs,
@@ -101,7 +104,17 @@ export class WhatsAppVoipNode {
       streamSubscriptions: this.#streamSubscriptions, config: this.#config, rtpStats: this.#rtpStats,
       engineSendCallback: this.#engineSendCallback,
       callbacks: { onAudioPlaybackData: this.#callbacks?.onAudioPlaybackData },
-      onMediaPipelineReady: (p) => { this.#mediaPipeline = p; },
+      isMediaCurrent: () => generation === this.#mediaGeneration,
+      onMediaPipelineCreated: (p) => {
+        if (generation === this.#mediaGeneration) { this.#mediaPipeline = p; this.#audioSendError = null; }
+      },
+      onMediaPipelineFailed: (p, error) => {
+        if (this.#mediaPipeline === p) {
+          this.#mediaPipeline = null;
+          this.#audioSendError = error instanceof Error ? error.message : String(error);
+        }
+      },
+      onAudioSendError: (error) => { if (generation === this.#mediaGeneration) this.#audioSendError = error.message; },
       log: this.#log,
     };
   }
@@ -188,12 +201,14 @@ export class WhatsAppVoipNode {
     }
     return {
       rtpSent: this.#rtpStats.sent, rtpReceived: this.#rtpStats.received, rtcpSent: this.#rtpStats.rtcpSent, rtcpReceived: this.#rtpStats.rtcpReceived, octetsSent: this.#rtpStats.octetsSent, octetsReceived: this.#rtpStats.octetsReceived,
+      audioSendError: this.#audioSendError,
       lastRtt: null as number | null,
       relayControllerStates: this.#relayControllers.map((c) => { const s = c.getStats(); return { id: c.id, state: s.state, allocateAttempts: s.allocateAttempts, bindAttempts: s.bindAttempts, pingAttempts: s.pingAttempts, keepaliveAttempts: s.keepaliveAttempts }; }),
     };
   }
 
   #doResetMedia(reason = "reset") {
+    this.#mediaGeneration++;
     if (this.#mediaPipeline) { try { this.#mediaPipeline.stop(); } catch {} this.#mediaPipeline = null; }
     const ctx = this.#relayCtx();
     disposeControllers(ctx);

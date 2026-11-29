@@ -7,6 +7,7 @@ const receiverStart = jest.fn<() => Promise<void>>()
 const receiverStop = jest.fn()
 const senderStart = jest.fn<() => Promise<void>>()
 const senderStop = jest.fn()
+let reportSenderError: ((error: Error) => void) | undefined
 
 jest.unstable_mockModule('../../VoIP/lib/media/ffmpegRtp', () => ({
 	FfmpegOpusRtpReceiver: class {
@@ -19,6 +20,9 @@ jest.unstable_mockModule('../../VoIP/lib/media/mlowWasmRtp', () => ({
 	MlowWasmRtpSender: class {
 		start = senderStart
 		stop = senderStop
+		constructor(options: { onError?: (error: Error) => void }) {
+			reportSenderError = options.onError
+		}
 	}
 }))
 jest.unstable_mockModule('../../VoIP/lib/media/rtpEngine', () => ({
@@ -87,6 +91,33 @@ describe('media pipeline lifecycle', () => {
 		finish()
 		await expect(start).rejects.toThrow('stopped during startup')
 		expect(receiverStop).toHaveBeenCalledTimes(2)
+		expect(senderStart).not.toHaveBeenCalled()
+	})
+
+	it('exposes an asynchronous sender failure in pipeline stats', async () => {
+		const pipeline = makePipeline()
+		await pipeline.start()
+		reportSenderError?.(new Error('decoder failed'))
+		expect(pipeline.getStats().audioSendError).toBe('decoder failed')
+		pipeline.stop()
+	})
+
+	it('rejects malformed replay frames explicitly', async () => {
+		const path = join(dir, 'malformed.jsonl')
+		writeFileSync(path, '{"hex":"nope"}\n')
+		process.env.CALL_REPLAY_OPUS_PATH = path
+		const pipeline = makePipeline()
+		await expect(pipeline.start()).rejects.toThrow('Invalid VoIP replay frame')
+		expect(receiverStop).toHaveBeenCalledTimes(1)
+	})
+
+	it('rejects oversized replay input and cleans up the receiver', async () => {
+		const path = join(dir, 'oversized.jsonl')
+		writeFileSync(path, Buffer.alloc(8 * 1024 * 1024 + 1))
+		process.env.CALL_REPLAY_OPUS_PATH = path
+		const pipeline = makePipeline()
+		await expect(pipeline.start()).rejects.toThrow('VoIP replay file exceeds 8 MiB limit')
+		expect(receiverStop).toHaveBeenCalledTimes(1)
 		expect(senderStart).not.toHaveBeenCalled()
 	})
 

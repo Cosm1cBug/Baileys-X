@@ -49,8 +49,11 @@ export interface RelaySetupCtx {
     onAudioPlaybackData?: (samples: Float32Array) => void;
   };
   log: (level: string, msg: string) => void;
-  /** Called by startPipeline when the async pipeline is ready. */
-  onMediaPipelineReady?: (p: MediaPipeline) => void;
+  /** Register the pipeline before asynchronous startup so reset can stop it. */
+  onMediaPipelineCreated?: (p: MediaPipeline) => void;
+  onMediaPipelineFailed?: (p: MediaPipeline, error: unknown) => void;
+  onAudioSendError?: (error: Error) => void;
+  isMediaCurrent?: () => boolean;
 }
 
 export function applyTransport(ctx: RelaySetupCtx, callId: string, relayInfo?: RelayInfo): void {
@@ -198,7 +201,8 @@ export function spawnControllers(ctx: RelaySetupCtx, callId: string, relay: Rela
   }
 }
 
-async function startPipeline(ctx: RelaySetupCtx, ctrl: RelayController): Promise<void> {
+export async function startPipeline(ctx: RelaySetupCtx, ctrl: RelayController): Promise<void> {
+  if (ctx.isMediaCurrent && !ctx.isMediaCurrent()) return;
   if (ctx.mediaPipeline) return;
   if (!ctx.uplinkSrtp || !ctx.downlinkSrtp) return;
   if (!ctx.engineSendCallback) return;
@@ -219,10 +223,23 @@ async function startPipeline(ctx: RelaySetupCtx, ctrl: RelayController): Promise
     targets: [{ ip: ctrl.ip, port: ctrl.port }],
     send: (pkt, ip, port) => { ctx.rtpStats.sent += 1; ctx.engineSendCallback?.(pkt, ip, port); },
     onAudioPlaybackData: (samples) => ctx.callbacks.onAudioPlaybackData?.(samples),
+    onAudioSendError: (error) => {
+      ctx.onAudioSendError?.(error);
+      ctx.log("error", `media sender failed: ${error.message}`);
+    },
   });
-  await ctx.mediaPipeline.start();
-  ctx.onMediaPipelineReady?.(ctx.mediaPipeline);
-  traceMarker("media_pipeline_started", { controllerId: ctrl.id, audioSource: src, senderSsrc: ctx.senderSsrc });
+  const pipeline = ctx.mediaPipeline;
+  ctx.onMediaPipelineCreated?.(pipeline);
+  try {
+    await pipeline.start();
+    if (ctx.isMediaCurrent && !ctx.isMediaCurrent()) return;
+    traceMarker("media_pipeline_started", { controllerId: ctrl.id, audioSource: src, senderSsrc: ctx.senderSsrc });
+  } catch (error) {
+    pipeline.stop();
+    if (ctx.mediaPipeline === pipeline) ctx.mediaPipeline = null;
+    ctx.onMediaPipelineFailed?.(pipeline, error);
+    throw error;
+  }
 }
 
 export function disposeControllers(ctx: RelaySetupCtx): void {

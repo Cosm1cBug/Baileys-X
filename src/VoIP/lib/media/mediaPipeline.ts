@@ -44,6 +44,7 @@ export interface MediaPipelineOptions {
   ffmpegPath?: string;
   send: (packet: Uint8Array, ip: string, port: number) => unknown;
   onAudioPlaybackData?: (samples: Float32Array) => void;
+  onAudioSendError?: (error: Error) => void;
   initialSequenceNumber?: number;
   initialTimestamp?: number;
   trace?: boolean;
@@ -60,6 +61,7 @@ export interface MediaPipelineStats {
   octetsReceived: number;
   stunDatagrams: number;
   unclassifiedDatagrams: number;
+  audioSendError: string | null;
 }
 
 const cloneStats = (stats: MediaPipelineStats): MediaPipelineStats => ({
@@ -71,6 +73,7 @@ const cloneStats = (stats: MediaPipelineStats): MediaPipelineStats => ({
   octetsReceived: stats.octetsReceived,
   stunDatagrams: stats.stunDatagrams,
   unclassifiedDatagrams: stats.unclassifiedDatagrams,
+  audioSendError: stats.audioSendError,
 });
 
 export class MediaPipeline {
@@ -83,7 +86,7 @@ export class MediaPipeline {
   #stopped = false;
   #stats: MediaPipelineStats = {
     rtpSent: 0, rtpReceived: 0, rtcpSent: 0, rtcpReceived: 0,
-    octetsSent: 0, octetsReceived: 0, stunDatagrams: 0, unclassifiedDatagrams: 0,
+    octetsSent: 0, octetsReceived: 0, stunDatagrams: 0, unclassifiedDatagrams: 0, audioSendError: null,
   };
   #traceEnabled: boolean;
   #warpRtpSendCount = 0;
@@ -150,6 +153,10 @@ export class MediaPipeline {
       ssrc: options.senderSsrc,
       audioFilter: options.audioFilter,
       onPacket: (packet) => this.#handleOutgoing(packet),
+      onError: (error) => {
+        this.#stats.audioSendError = error.message;
+        options.onAudioSendError?.(error);
+      },
     });
   }
 
@@ -157,37 +164,60 @@ export class MediaPipeline {
     if (this.#started) return;
     if (this.#stopped) throw new Error("MediaPipeline already stopped");
     this.#started = true;
-    await this.receiver.start();
-    if (this.#stopped) {
-      // The receiver may have completed its asynchronous startup after stop().
-      this.receiver.stop();
-      throw new Error("MediaPipeline stopped during startup");
-    }
+    try {
+      await this.receiver.start();
+      if (this.#stopped) {
+        // The receiver may have completed its asynchronous startup after stop().
+        this.receiver.stop();
+        throw new Error("MediaPipeline stopped during startup");
+      }
 
-    const replayPath = process.env.CALL_REPLAY_OPUS_PATH;
-    if (replayPath) {
-      this.#startReplay(replayPath);
-      return;
-    }
+      const replayPath = process.env.CALL_REPLAY_OPUS_PATH;
+      if (replayPath) {
+        this.#startReplay(replayPath);
+        return;
+      }
 
-    await this.sender.start();
+      await this.sender.start();
+      if (this.#stopped) throw new Error("MediaPipeline stopped during startup");
+    } catch (error) {
+      this.stop();
+      throw error;
+    }
   }
 
   #startReplay(path: string): void {
-    const lines: string[] = nodeFs.readFileSync(path, "utf8").split("\n").filter((l: string) => l.trim());
+    // This diagnostic replay format is loaded in memory; reject oversized input
+    // rather than trusting stat() or reading an unbounded stream into memory.
+    const maxBytes = 8 * 1024 * 1024;
+    const fd = nodeFs.openSync(path, "r");
+    const chunks: Buffer[] = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, maxBytes + 1 - total));
+        const read = nodeFs.readSync(fd, chunk, 0, chunk.length, null);
+        if (!read) break;
+        total += read;
+        if (total > maxBytes) throw new Error("VoIP replay file exceeds 8 MiB limit");
+        chunks.push(chunk.subarray(0, read));
+      }
+    } finally {
+      nodeFs.closeSync(fd);
+    }
+    const lines: string[] = Buffer.concat(chunks, total).toString("utf8").split("\n").filter((l: string) => l.trim());
     const frames: Uint8Array[] = [];
-    for (const l of lines) {
-      try {
-        const d = JSON.parse(l);
-        if (typeof d.hex === "string" && d.hex.length >= 2) {
-          frames.push(Uint8Array.from(Buffer.from(d.hex, "hex")));
-        }
-      } catch {}
+    for (const [index, line] of lines.entries()) {
+      let hex: unknown;
+      try { hex = JSON.parse(line).hex; } catch {
+        throw new Error(`Invalid VoIP replay JSON at line ${index + 1}`);
+      }
+      if (typeof hex !== "string" || !/^(?:[0-9a-fA-F]{2})+$/.test(hex)) {
+        throw new Error(`Invalid VoIP replay frame at line ${index + 1}`);
+      }
+      frames.push(Uint8Array.from(Buffer.from(hex, "hex")));
     }
-    if (frames.length === 0) {
-      console.error(`[replay] no frames loaded from ${path}`);
-      return;
-    }
+    if (frames.length === 0) throw new Error("VoIP replay file contains no frames");
     console.error(`[replay] loaded ${frames.length} Opus frames from ${path}; feeding at ${this.#paceIntervalMs}ms`);
     let i = 0;
     const loop = Boolean(Number(process.env.CALL_REPLAY_LOOP ?? "1"));

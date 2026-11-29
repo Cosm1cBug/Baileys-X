@@ -1686,6 +1686,15 @@ manually. Everything is also exported individually from
 `baileys/lib/VoIP/index.js` (`WhatsAppVoipNode`, `buildOfferStanza`,
 `extractOfferEnc`, SRTP/WARP helpers, …).
 
+Outgoing audio is decoded incrementally and paced rather than buffering the entire
+source. A finite source is reopened and decoded again when it ends; device and
+network inputs must therefore tolerate reopening. Sender failures are available
+as `calling.voip.getMediaStats().audioSendError` and through `onLog`. The
+optional diagnostic `CALL_REPLAY_OPUS_PATH` file is limited to 8 MiB and fails
+explicitly if larger. The existing outgoing packet queue can still drop frames
+when full; this does not provide complete VoIP resource protection. These paths
+have not been verified with a live WhatsApp call.
+
 ### Incoming calls
 
 Every inbound stanza is reported twice:
