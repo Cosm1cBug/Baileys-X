@@ -785,6 +785,71 @@ describe('getHttpStream', () => {
 		await expect(promise).rejects.toThrow('caller aborted')
 	})
 
+	it('times out a stalled response body and cancels the source', async () => {
+		let cancelled = false
+		globalThis.fetch = jest.fn(
+			async () =>
+				new Response(
+					new ReadableStream({
+						cancel() {
+							cancelled = true
+						}
+					})
+				)
+		)
+		const stream = await getHttpStream('https://example.com/stalled', { bodyTimeoutMs: 30 })
+		await expect(toBuffer(stream)).rejects.toThrow('HTTP body transfer timed out')
+		expect(cancelled).toBe(true)
+	})
+
+	it('honours abort after response headers even without a size limit', async () => {
+		let cancelled = false
+		globalThis.fetch = jest.fn(
+			async () =>
+				new Response(
+					new ReadableStream({
+						cancel() {
+							cancelled = true
+						}
+					})
+				)
+		)
+		const controller = new AbortController()
+		const stream = await getHttpStream('https://example.com/stalled', {
+			signal: controller.signal,
+			maxContentLength: Infinity
+		})
+		const consumption = toBuffer(stream)
+		controller.abort(new Error('cancel after headers'))
+		await expect(consumption).rejects.toThrow('cancel after headers')
+		expect(cancelled).toBe(true)
+	})
+
+	it('applies the body deadline while the consumer is backpressured', async () => {
+		globalThis.fetch = jest.fn(
+			async () =>
+				new Response(
+					new ReadableStream({
+						start(controller) {
+							controller.enqueue(Buffer.alloc(128 * 1024))
+						}
+					})
+				)
+		)
+		const stream = await getHttpStream('https://example.com/slow-consumer', { bodyTimeoutMs: 30 })
+		const error = new Promise<Error>(resolve => stream.once('error', resolve))
+		await expect(error).resolves.toThrow('HTTP body transfer timed out')
+	})
+
+	it('rejects invalid body deadlines before fetching', async () => {
+		const fetch = jest.fn<typeof globalThis.fetch>()
+		globalThis.fetch = fetch
+		await expect(getHttpStream('https://example.com', { bodyTimeoutMs: -1 })).rejects.toThrow(
+			'Invalid HTTP body timeout'
+		)
+		expect(fetch).not.toHaveBeenCalled()
+	})
+
 	it('still throws a Boom with the status for non-OK responses', async () => {
 		globalThis.fetch = jest.fn(
 			async () => ({ ok: false, status: 404, headers: new Headers(), body: Readable.from([]) }) as unknown as Response

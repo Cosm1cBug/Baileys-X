@@ -504,6 +504,8 @@ export async function generateThumbnail(
 
 /** Default time to wait for response headers when fetching remote media (ms). */
 export const DEFAULT_HTTP_FETCH_TIMEOUT_MS = 30_000
+/** Default overall response body deadline, including time spent under backpressure. */
+export const DEFAULT_HTTP_BODY_TIMEOUT_MS = 10 * 60 * 1000
 
 /**
  * Default cap on remote media bodies fetched through `getHttpStream` (512 MiB).
@@ -517,20 +519,26 @@ export type HttpStreamOptions = RequestInit & {
 	isStream?: true
 	/** Max response body size in bytes; `Infinity` disables the cap. */
 	maxContentLength?: number
-	/** Time to wait for response headers in ms (the body itself is not timed). 0 / `Infinity` disables. */
+	/** Time to wait for response headers in ms. 0 / `Infinity` disables. */
 	timeoutMs?: number
+	/** Overall body transfer deadline in ms, including consumer backpressure. 0 / `Infinity` disables. */
+	bodyTimeoutMs?: number
 }
 
 export const getHttpStream = async (url: string | URL, options: HttpStreamOptions = {}) => {
 	const {
 		timeoutMs = DEFAULT_HTTP_FETCH_TIMEOUT_MS,
+		bodyTimeoutMs = DEFAULT_HTTP_BODY_TIMEOUT_MS,
 		maxContentLength = DEFAULT_HTTP_MAX_CONTENT_LENGTH_BYTES,
 		signal: callerSignal,
 		...fetchOptions
 	} = options
 
-	// The timeout covers connect + response headers only; it is cleared once the
-	// response arrives so long downloads are bounded by size, not wall-clock.
+	if (!(bodyTimeoutMs === Infinity || (Number.isFinite(bodyTimeoutMs) && bodyTimeoutMs >= 0))) {
+		throw new RangeError('Invalid HTTP body timeout')
+	}
+
+	// The header timeout and body deadline are independent.
 	const controller = new AbortController()
 	const onCallerAbort = () => controller.abort(callerSignal?.reason)
 	let timeout: NodeJS.Timeout | undefined
@@ -587,14 +595,10 @@ export const getHttpStream = async (url: string | URL, options: HttpStreamOption
 	// @ts-ignore Node18+ Readable.fromWeb exists
 	const body: Readable = response.body instanceof Readable ? response.body : Readable.fromWeb(response.body as any)
 
-	if (!Number.isFinite(maxContentLength)) {
-		return body
-	}
-
 	// Chunked responses may not declare a length, so enforce the cap while streaming.
 	// pipeline (not pipe) so source errors and consumer cancellation propagate both ways.
 	let received = 0
-	return pipeline(
+	const output = pipeline(
 		body,
 		new Transform({
 			transform(chunk: Buffer, _encoding, callback) {
@@ -614,6 +618,25 @@ export const getHttpStream = async (url: string | URL, options: HttpStreamOption
 		}),
 		() => {}
 	)
+	const abortBody = (reason: Error) => {
+		output.destroy(reason)
+		controller.abort(reason)
+	}
+
+	const onBodyAbort = () =>
+		abortBody(callerSignal?.reason instanceof Error ? callerSignal.reason : new Error('HTTP body transfer aborted'))
+	const bodyTimer =
+		Number.isFinite(bodyTimeoutMs) && bodyTimeoutMs > 0
+			? setTimeout(() => abortBody(new Error(`HTTP body transfer timed out after ${bodyTimeoutMs}ms`)), bodyTimeoutMs)
+			: undefined
+	bodyTimer?.unref()
+	callerSignal?.addEventListener('abort', onBodyAbort, { once: true })
+	output.once('close', () => {
+		if (bodyTimer) clearTimeout(bodyTimer)
+		callerSignal?.removeEventListener('abort', onBodyAbort)
+	})
+	if (callerSignal?.aborted) onBodyAbort()
+	return output
 }
 
 type EncryptedStreamOptions = {
@@ -745,7 +768,7 @@ export const DEF_MEDIA_HOST = 'mmg.whatsapp.net'
 export type MediaDownloadOptions = {
 	startByte?: number
 	endByte?: number
-	options?: RequestInit
+	options?: HttpStreamOptions
 	/** Optional media host override; falls back to DEF_MEDIA_HOST when not provided. */
 	host?: string
 	/** Maximum bytes reserved for one encrypted download (at most 512 MiB). */
