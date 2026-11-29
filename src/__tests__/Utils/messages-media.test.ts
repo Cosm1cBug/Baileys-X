@@ -1,5 +1,5 @@
 import { jest } from '@jest/globals'
-import { createCipheriv, hkdfSync, randomBytes } from 'crypto'
+import { createCipheriv, createHmac, hkdfSync, randomBytes } from 'crypto'
 import * as fs from 'fs'
 import * as http from 'http'
 import { Agent } from 'https'
@@ -435,7 +435,8 @@ describe('downloadEncryptedContent', () => {
 
 		const stream = await downloadEncryptedContent('https://mmg.whatsapp.net/media', {
 			cipherKey: Buffer.alloc(32),
-			iv: Buffer.alloc(16)
+			iv: Buffer.alloc(16),
+			macKey: Buffer.alloc(32)
 		})
 		const consumption = toBuffer(stream)
 		const terminated = new TypeError('terminated')
@@ -452,14 +453,53 @@ describe('downloadEncryptedContent', () => {
 	it('continues to decrypt a complete response body', async () => {
 		const cipherKey = Buffer.alloc(32, 1)
 		const iv = Buffer.alloc(16, 2)
+		const macKey = Buffer.alloc(32, 3)
 		const plaintext = Buffer.from('media payload')
 		const cipher = createCipheriv('aes-256-cbc', cipherKey, iv)
 		const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()])
-		globalThis.fetch = (async () => new Response(encrypted)) as typeof fetch
+		const mac = createHmac('sha256', macKey).update(iv).update(encrypted).digest().subarray(0, 10)
+		globalThis.fetch = (async () => new Response(Buffer.concat([encrypted, mac]))) as typeof fetch
 
-		const stream = await downloadEncryptedContent('https://mmg.whatsapp.net/media', { cipherKey, iv })
+		const stream = await downloadEncryptedContent('https://mmg.whatsapp.net/media', { cipherKey, iv, macKey })
 
 		await expect(toBuffer(stream)).resolves.toEqual(plaintext)
+	})
+
+	it('rejects corrupted media and verifies the full response for byte ranges', async () => {
+		const cipherKey = Buffer.alloc(32, 1)
+		const iv = Buffer.alloc(16, 2)
+		const macKey = Buffer.alloc(32, 3)
+		const plaintext = Buffer.from('verified media range')
+		const cipher = createCipheriv('aes-256-cbc', cipherKey, iv)
+		const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()])
+		const mac = createHmac('sha256', macKey).update(iv).update(ciphertext).digest().subarray(0, 10)
+		const payload = Buffer.concat([ciphertext, mac])
+		let receivedRange: string | null = 'not-called'
+		globalThis.fetch = (async (_url, options) => {
+			receivedRange = new Headers(options?.headers).get('range')
+			return new Response(payload)
+		}) as typeof fetch
+		const stream = await downloadEncryptedContent(
+			'https://mmg.whatsapp.net/media',
+			{ cipherKey, iv, macKey },
+			{
+				startByte: 2,
+				endByte: 9,
+				options: { headers: { Range: 'bytes=2-9' } }
+			}
+		)
+		expect(await toBuffer(stream)).toEqual(plaintext.subarray(2, 9))
+		expect(receivedRange).toBeNull()
+
+		payload[0] = payload[0]! ^ 1
+		const corrupted = await downloadEncryptedContent('https://mmg.whatsapp.net/media', { cipherKey, iv, macKey })
+		await expect(toBuffer(corrupted)).rejects.toThrow('MAC mismatch')
+	})
+
+	it('rejects low-level downloads without a MAC key', async () => {
+		await expect(
+			downloadEncryptedContent('https://mmg.whatsapp.net/media', { cipherKey: Buffer.alloc(32), iv: Buffer.alloc(16) })
+		).rejects.toThrow('MAC key is required')
 	})
 
 	it('destroys the response body when the returned stream is cancelled', async () => {
@@ -479,7 +519,8 @@ describe('downloadEncryptedContent', () => {
 		globalThis.fetch = (async () => response) as typeof fetch
 		const stream = await downloadEncryptedContent('https://mmg.whatsapp.net/media', {
 			cipherKey: Buffer.alloc(32),
-			iv: Buffer.alloc(16)
+			iv: Buffer.alloc(16),
+			macKey: Buffer.alloc(32)
 		})
 
 		stream.destroy()
