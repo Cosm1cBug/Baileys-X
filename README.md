@@ -1692,7 +1692,12 @@ network inputs must therefore tolerate reopening. Sender failures are available
 as `calling.voip.getMediaStats().audioSendError` and through `onLog`; receiver
 failures are similarly available as `audioReceiveError`. The outgoing queue holds
 at most 50 frames of at most 64 KiB each; the producer waits for space instead
-of dropping queued frames. Stopping a call cancels pending and queued audio.
+of dropping queued frames. `getMediaStats()` exposes `audioQueueDepthFrames`,
+`audioQueueHighWaterFrames`, `audioQueueBackpressureEvents`, and
+`audioFramesDropped` (overflow drops only; backpressure keeps this at zero).
+The high-water mark and counters accumulate over media resets for the engine
+instance. They do not count other kinds of loss. Stopping a call cancels pending
+and queued audio, which is not included in the overflow-drop count.
 The optional diagnostic `CALL_REPLAY_OPUS_PATH` file is limited to 8 MiB and
 10,000 frames and fails explicitly if either limit is exceeded. These limits do not guarantee low latency or cover
 all possible loss, and the paths have not been verified with a live WhatsApp call.

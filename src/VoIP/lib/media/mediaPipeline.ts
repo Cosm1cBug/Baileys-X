@@ -64,6 +64,11 @@ export interface MediaPipelineStats {
   unclassifiedDatagrams: number;
   audioSendError: string | null;
   audioReceiveError: string | null;
+  /** Frames dropped by queue overflow; backpressure avoids overflow drops. */
+  audioFramesDropped: number;
+  audioQueueDepthFrames: number;
+  audioQueueHighWaterFrames: number;
+  audioQueueBackpressureEvents: number;
 }
 
 const cloneStats = (stats: MediaPipelineStats): MediaPipelineStats => ({
@@ -77,6 +82,10 @@ const cloneStats = (stats: MediaPipelineStats): MediaPipelineStats => ({
   unclassifiedDatagrams: stats.unclassifiedDatagrams,
   audioSendError: stats.audioSendError,
   audioReceiveError: stats.audioReceiveError,
+  audioFramesDropped: stats.audioFramesDropped,
+  audioQueueDepthFrames: stats.audioQueueDepthFrames,
+  audioQueueHighWaterFrames: stats.audioQueueHighWaterFrames,
+  audioQueueBackpressureEvents: stats.audioQueueBackpressureEvents,
 });
 
 export class MediaPipeline {
@@ -91,6 +100,7 @@ export class MediaPipeline {
   #stats: MediaPipelineStats = {
     rtpSent: 0, rtpReceived: 0, rtcpSent: 0, rtcpReceived: 0,
     octetsSent: 0, octetsReceived: 0, stunDatagrams: 0, unclassifiedDatagrams: 0, audioSendError: null, audioReceiveError: null,
+    audioFramesDropped: 0, audioQueueDepthFrames: 0, audioQueueHighWaterFrames: 0, audioQueueBackpressureEvents: 0,
   };
   #traceEnabled: boolean;
   #warpRtpSendCount = 0;
@@ -284,7 +294,7 @@ export class MediaPipeline {
   }
 
   getStats(): MediaPipelineStats {
-    return cloneStats(this.#stats);
+    return { ...cloneStats(this.#stats), audioQueueDepthFrames: this.#opusQueue.length };
   }
 
   setDownlink(downlink: SrtpContext, expectedPeerSsrcs?: number[]): void {
@@ -354,10 +364,12 @@ export class MediaPipeline {
     if (this.#stopped || !this.#started) throw new Error("MediaPipeline is not running");
     while (this.#opusQueue.length >= MediaPipeline.PACE_MAX_QUEUE_FRAMES) {
       if (this.#spaceWaiter) throw new Error("Concurrent audio queue producers are not supported");
+      this.#stats.audioQueueBackpressureEvents += 1;
       await new Promise<void>((resolve, reject) => { this.#spaceWaiter = { resolve, reject }; });
       if (this.#stopped || !this.#started) throw new Error("MediaPipeline is not running");
     }
     this.#opusQueue.push(frame);
+    this.#stats.audioQueueHighWaterFrames = Math.max(this.#stats.audioQueueHighWaterFrames, this.#opusQueue.length);
     this.#maybeStartPacer();
   }
 

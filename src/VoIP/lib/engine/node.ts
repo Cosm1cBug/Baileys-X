@@ -72,6 +72,9 @@ export class WhatsAppVoipNode {
   #audioReceiveError: string | null = null;
   #streamSubscriptions: RelayStreamSubscriptionEntry[] = [];
   #rtpStats = { sent: 0, received: 0, rtcpSent: 0, rtcpReceived: 0, octetsSent: 0, octetsReceived: 0 };
+  #audioFramesDropped = 0;
+  #audioQueueHighWaterFrames = 0;
+  #audioQueueBackpressureEvents = 0;
   #engineSendCallback: ((data: Uint8Array, ip: string, port: number) => unknown) | null = null;
 
   #e2eCallKey: Buffer | null = null;
@@ -116,6 +119,7 @@ export class WhatsAppVoipNode {
       },
       onMediaPipelineFailed: (p, error) => {
         if (this.#mediaPipeline === p) {
+          this.#retainAudioQueueStats(p);
           this.#mediaPipeline = null;
           if (!this.#audioReceiveError) this.#audioSendError = error instanceof Error ? error.message : String(error);
         }
@@ -202,23 +206,38 @@ export class WhatsAppVoipNode {
   getExpectedPeerSsrcs(): number[] { return [...this.#e2eExpectedPeerSsrcs]; }
 
   getMediaStats() {
-    if (this.#mediaPipeline) {
-      const s = this.#mediaPipeline.getStats();
-      Object.assign(this.#rtpStats, { sent: s.rtpSent, received: s.rtpReceived, rtcpSent: s.rtcpSent, rtcpReceived: s.rtcpReceived, octetsSent: s.octetsSent, octetsReceived: s.octetsReceived });
+    const media = this.#mediaPipeline?.getStats();
+    if (media) {
+      Object.assign(this.#rtpStats, { sent: media.rtpSent, received: media.rtpReceived, rtcpSent: media.rtcpSent, rtcpReceived: media.rtcpReceived, octetsSent: media.octetsSent, octetsReceived: media.octetsReceived });
     }
     return {
       rtpSent: this.#rtpStats.sent, rtpReceived: this.#rtpStats.received, rtcpSent: this.#rtpStats.rtcpSent, rtcpReceived: this.#rtpStats.rtcpReceived, octetsSent: this.#rtpStats.octetsSent, octetsReceived: this.#rtpStats.octetsReceived,
       audioSendError: this.#audioSendError,
       audioReceiveError: this.#audioReceiveError,
+      audioFramesDropped: this.#audioFramesDropped + (media?.audioFramesDropped ?? 0),
+      audioQueueDepthFrames: media?.audioQueueDepthFrames ?? 0,
+      audioQueueHighWaterFrames: Math.max(this.#audioQueueHighWaterFrames, media?.audioQueueHighWaterFrames ?? 0),
+      audioQueueBackpressureEvents: this.#audioQueueBackpressureEvents + (media?.audioQueueBackpressureEvents ?? 0),
       lastRtt: null as number | null,
       relayControllerStates: this.#relayControllers.map((c) => { const s = c.getStats(); return { id: c.id, state: s.state, allocateAttempts: s.allocateAttempts, bindAttempts: s.bindAttempts, pingAttempts: s.pingAttempts, keepaliveAttempts: s.keepaliveAttempts }; }),
     };
   }
 
+  #retainAudioQueueStats(pipeline: MediaPipeline) {
+    const media = pipeline.getStats();
+    this.#audioFramesDropped += media.audioFramesDropped;
+    this.#audioQueueHighWaterFrames = Math.max(this.#audioQueueHighWaterFrames, media.audioQueueHighWaterFrames);
+    this.#audioQueueBackpressureEvents += media.audioQueueBackpressureEvents;
+  }
+
   #doResetMedia(reason = "reset") {
     this.#mediaGeneration++;
     this.#relayGeneration++;
-    if (this.#mediaPipeline) { try { this.#mediaPipeline.stop(); } catch {} this.#mediaPipeline = null; }
+    if (this.#mediaPipeline) {
+      this.#retainAudioQueueStats(this.#mediaPipeline);
+      try { this.#mediaPipeline.stop(); } catch {}
+      this.#mediaPipeline = null;
+    }
     const ctx = this.#relayCtx();
     disposeControllers(ctx);
     this.#adoptRelayCtx(ctx);
