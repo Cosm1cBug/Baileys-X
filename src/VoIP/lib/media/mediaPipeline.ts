@@ -60,6 +60,11 @@ export interface MediaPipelineStats {
   octetsReceived: number;
   stunDatagrams: number;
   unclassifiedDatagrams: number;
+  /** Frames discarded because the outgoing audio queue was full. */
+  audioFramesDropped: number;
+  /** Current and peak outgoing audio queue depths, in 60 ms frames. */
+  audioQueueDepthFrames: number;
+  audioQueueHighWaterFrames: number;
 }
 
 const cloneStats = (stats: MediaPipelineStats): MediaPipelineStats => ({
@@ -71,6 +76,9 @@ const cloneStats = (stats: MediaPipelineStats): MediaPipelineStats => ({
   octetsReceived: stats.octetsReceived,
   stunDatagrams: stats.stunDatagrams,
   unclassifiedDatagrams: stats.unclassifiedDatagrams,
+  audioFramesDropped: stats.audioFramesDropped,
+  audioQueueDepthFrames: stats.audioQueueDepthFrames,
+  audioQueueHighWaterFrames: stats.audioQueueHighWaterFrames,
 });
 
 export class MediaPipeline {
@@ -84,6 +92,7 @@ export class MediaPipeline {
   #stats: MediaPipelineStats = {
     rtpSent: 0, rtpReceived: 0, rtcpSent: 0, rtcpReceived: 0,
     octetsSent: 0, octetsReceived: 0, stunDatagrams: 0, unclassifiedDatagrams: 0,
+    audioFramesDropped: 0, audioQueueDepthFrames: 0, audioQueueHighWaterFrames: 0,
   };
   #traceEnabled: boolean;
   #warpRtpSendCount = 0;
@@ -192,10 +201,7 @@ export class MediaPipeline {
         i = 0;
       }
       const f = frames[i++]!;
-      if (this.#opusQueue.length >= MediaPipeline.PACE_MAX_QUEUE_FRAMES) {
-        this.#opusQueue.shift();
-      }
-      this.#opusQueue.push(f);
+      this.#enqueueAudioFrame(f);
       this.#maybeStartPacer();
       setTimeout(feed, this.#paceIntervalMs);
     };
@@ -216,7 +222,16 @@ export class MediaPipeline {
   }
 
   getStats(): MediaPipelineStats {
-    return cloneStats(this.#stats);
+    return { ...cloneStats(this.#stats), audioQueueDepthFrames: this.#opusQueue.length };
+  }
+
+  #enqueueAudioFrame(frame: Uint8Array): void {
+    if (this.#opusQueue.length >= MediaPipeline.PACE_MAX_QUEUE_FRAMES) {
+      this.#opusQueue.shift();
+      this.#stats.audioFramesDropped += 1;
+    }
+    this.#opusQueue.push(frame);
+    this.#stats.audioQueueHighWaterFrames = Math.max(this.#stats.audioQueueHighWaterFrames, this.#opusQueue.length);
   }
 
   setDownlink(downlink: SrtpContext, expectedPeerSsrcs?: number[]): void {
@@ -282,10 +297,7 @@ export class MediaPipeline {
     const opusBytes = rawRtpPacket.slice(payloadOffset);
     traceMediaPacket("ffmpeg_rtp", rawRtpPacket, { payloadOffset, payloadLength: opusBytes.length, opusToc: opusBytes[0] ?? null });
     traceMediaPacket("opus_payload", opusBytes, { source: "ffmpeg", opusToc: opusBytes[0] ?? null });
-    if (this.#opusQueue.length >= MediaPipeline.PACE_MAX_QUEUE_FRAMES) {
-      this.#opusQueue.shift();
-    }
-    this.#opusQueue.push(opusBytes);
+    this.#enqueueAudioFrame(opusBytes);
     this.#maybeStartPacer();
   }
 

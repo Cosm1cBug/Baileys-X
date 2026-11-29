@@ -1686,6 +1686,8 @@ manually. Everything is also exported individually from
 `baileys/lib/VoIP/index.js` (`WhatsAppVoipNode`, `buildOfferStanza`,
 `extractOfferEnc`, SRTP/WARP helpers, …).
 
+`calling.voip.getMediaStats()` reports `audioQueueDepthFrames`, `audioQueueHighWaterFrames` and `audioFramesDropped` for the outgoing audio pacer. Frames currently represent 60 ms each. The drop count and high-water mark accumulate for the engine instance; queue depth is zero when no pipeline is active. These metrics report queue overflow only, not all possible audio loss. The existing 10,000-frame cap is still large and is not a low-latency guarantee.
+
 ### Incoming calls
 
 Every inbound stanza is reported twice:
