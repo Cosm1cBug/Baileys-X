@@ -15,7 +15,12 @@ describe('retry work service', () => {
 			nextActive: async () => undefined,
 			transitionWork: async () => claim
 		}
-		const service = new RetryWorkService(store, { limit: 2, maxActive: 4, observe: event => events.push(event) })
+		const service = new RetryWorkService(store, {
+			limit: 2,
+			maxActive: 4,
+			maxRetained: 100,
+			observe: event => events.push(event)
+		})
 		let settled = false
 		const result = service.claim('key', 'token', 'owner').then(value => {
 			settled = true
@@ -47,7 +52,12 @@ describe('retry work service', () => {
 				throw failure
 			}
 		}
-		const service = new RetryWorkService(store, { limit: 2, maxActive: 4, observe: event => events.push(event) })
+		const service = new RetryWorkService(store, {
+			limit: 2,
+			maxActive: 4,
+			maxRetained: 100,
+			observe: event => events.push(event)
+		})
 		await expect(service.accept({ key: 'secret', token: 'secret', workRef: 'secret', initial: 0 })).rejects.toBe(
 			failure
 		)
@@ -70,13 +80,13 @@ describe('retry work service', () => {
 				throw new Error('unused')
 			}
 		}
-		const options = { limit: 2, maxActive: 3 }
+		const options = { limit: 2, maxActive: 3, maxRetained: 100 }
 		const service = new RetryWorkService(store, options)
 		options.limit = 100
 		options.maxActive = 100
 		await service.accept({ key: 'k', token: 't', workRef: 'r', initial: 0 })
-		expect(acceptWork).toHaveBeenCalledWith('k', 2, 0, 't', 'r', 3)
-		expect(() => new RetryWorkService(store, { limit: -1, maxActive: 1 })).toThrow()
-		expect(() => new RetryWorkService(store, { limit: 1, maxActive: 0 })).toThrow()
+		expect(acceptWork).toHaveBeenCalledWith('k', 2, 0, 't', 'r', 3, 100)
+		expect(() => new RetryWorkService(store, { limit: -1, maxActive: 1, maxRetained: 100 })).toThrow()
+		expect(() => new RetryWorkService(store, { limit: 1, maxActive: 0, maxRetained: 100 })).toThrow()
 	})
 })

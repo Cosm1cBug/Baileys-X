@@ -383,21 +383,21 @@ describe.each([
 		const a = makeSQLiteRetryBudgetStore(first)
 		const b = makeSQLiteRetryBudgetStore(second)
 		const key = retryBudgetKey(identity)
-		expect(a.acceptWork(key, 3, 0, 'attempt', 'ref-1', 1)).toEqual({ status: 'accepted', count: 1 })
-		expect(b.acceptWork(key, 3, 0, 'attempt', 'ref-1', 1)).toEqual({ status: 'duplicate', count: 1 })
-		expect(() => b.acceptWork(key, 3, 0, 'attempt', 'other', 1)).toThrow('Contradictory')
-		expect(b.acceptWork(key, 3, 0, 'next', 'ref-2', 1)).toEqual({ status: 'full', count: 1 })
+		expect(a.acceptWork(key, 3, 0, 'attempt', 'ref-1', 1, 100)).toEqual({ status: 'accepted', count: 1 })
+		expect(b.acceptWork(key, 3, 0, 'attempt', 'ref-1', 1, 100)).toEqual({ status: 'duplicate', count: 1 })
+		expect(() => b.acceptWork(key, 3, 0, 'attempt', 'other', 1, 100)).toThrow('Contradictory')
+		expect(b.acceptWork(key, 3, 0, 'next', 'ref-2', 1, 100)).toEqual({ status: 'full', count: 1 })
 		expect(b.nextPending()).toEqual({ key, token: 'attempt', workRef: 'ref-1', state: { status: 'pending' } })
 		expect(b.transitionWork(key, 'attempt', { type: 'claim', owner: 'worker-a' }).sendPermit).toBe(true)
 		expect(a.transitionWork(key, 'attempt', { type: 'claim', owner: 'worker-a' }).sendPermit).toBe(false)
 		expect(() => a.transitionWork(key, 'attempt', { type: 'claim', owner: 'worker-b' })).toThrow()
 		expect(a.nextPending()).toBeUndefined()
-		expect(b.acceptWork(key, 3, 0, 'next', 'ref-2', 1)).toEqual({ status: 'full', count: 1 })
+		expect(b.acceptWork(key, 3, 0, 'next', 'ref-2', 1, 100)).toEqual({ status: 'full', count: 1 })
 		expect(
 			b.transitionWork(key, 'attempt', { type: 'finish', owner: 'worker-a', outcome: 'failed' }).state.status
 		).toBe('failed')
 		expect(a.get(key)).toBe(1)
-		expect(a.acceptWork(key, 3, 0, 'next', 'ref-2', 1)).toEqual({ status: 'accepted', count: 2 })
+		expect(a.acceptWork(key, 3, 0, 'next', 'ref-2', 1, 100)).toEqual({ status: 'accepted', count: 2 })
 		expect(() => a.consumeOnce(key, 3, 0, 'third')).toThrow('requires work acceptance')
 	})
 
@@ -405,11 +405,12 @@ describe.each([
 		const a = new RetryWorkService(makeSQLiteRetryBudgetStore(first), {
 			limit: 2,
 			maxActive: 2,
+			maxRetained: 100,
 			observe: () => {
 				throw new Error('observer')
 			}
 		})
-		const b = new RetryWorkService(makeSQLiteRetryBudgetStore(second), { limit: 2, maxActive: 2 })
+		const b = new RetryWorkService(makeSQLiteRetryBudgetStore(second), { limit: 2, maxActive: 2, maxRetained: 100 })
 		const input = { key: 'service-key', token: 'token', workRef: 'reference', initial: 0 }
 		const outcomes = await Promise.all([a.accept(input), b.accept(input)])
 		expect(outcomes.map(result => result.status).sort()).toEqual(['accepted', 'duplicate'])
@@ -425,6 +426,49 @@ describe.each([
 		expect(makeSQLiteRetryBudgetStore(second).get(input.key)).toBe(1)
 		await expect(b.claim(input.key, input.token, 'other')).rejects.toThrow()
 	})
+
+	it('bounds retained evidence without pruning and preserves duplicate decisions at capacity', () => {
+		const a = makeSQLiteRetryBudgetStore(first)
+		const b = makeSQLiteRetryBudgetStore(second)
+		expect(a.consumeOnce('older', 3, 0, 'old')).toEqual({ status: 'accepted', count: 1 })
+		expect(a.acceptWork('work', 3, 0, 'token', 'ref', 10, 2)).toEqual({ status: 'accepted', count: 1 })
+		a.transitionWork('work', 'token', { type: 'cancel' })
+		expect(b.acceptWork('new', 3, 0, 'new', 'ref', 10, 2)).toEqual({ status: 'retention-full', count: 0 })
+		expect(b.acceptWork('work', 3, 0, 'token', 'ref', 10, 2)).toEqual({ status: 'duplicate', count: 1 })
+		expect(b.consumeOnce('older', 3, 0, 'old')).toEqual({ status: 'duplicate', count: 1 })
+		expect(() => b.consumeOnce('other', 3, 0, 'new')).toThrow('Retry evidence capacity exhausted')
+		expect(b.get('other')).toBeUndefined()
+		expect(() => b.acceptWork('new', 3, 0, 'new', 'ref', 10, 3)).toThrow('capacity mismatch')
+		expect(a.get('work')).toBe(1)
+	})
+
+	it('activates the evidence policy even when pre-existing records already fill it', () => {
+		const store = makeSQLiteRetryBudgetStore(first)
+		expect(store.consumeOnce('old-a', 3, 0, 'first')).toEqual({ status: 'accepted', count: 1 })
+		expect(store.consumeOnce('old-b', 3, 0, 'second')).toEqual({ status: 'accepted', count: 1 })
+		expect(store.acceptWork('work', 3, 0, 'token', 'ref', 10, 2)).toEqual({ status: 'retention-full', count: 0 })
+		expect(() => makeSQLiteRetryBudgetStore(second).consumeOnce('other', 3, 0, 'new')).toThrow('capacity exhausted')
+	})
+
+	it('enforces retained evidence capacity across separate worker processes', async () => {
+		makeSQLiteRetryBudgetStore(first)
+		const worker = join(process.cwd(), 'test/fixtures/sqlite-retry-work-worker.mjs')
+		const execute = promisify(execFile)
+		const results = await Promise.all(
+			Array.from({ length: 5 }, (_, i) =>
+				execute(process.execPath, ['--import', 'tsx', worker, join(dir, 'retry.db'), 'accept-capacity', `key-${i}`], {
+					env: { ...process.env, RETRY_SQLITE_DRIVER: name }
+				})
+			)
+		)
+		expect(results.map(result => result.stdout.trim()).sort()).toEqual([
+			'accepted',
+			'accepted',
+			'retention-full',
+			'retention-full',
+			'retention-full'
+		])
+	}, 30000)
 
 	it('commits one acceptance and grants one claim across worker processes', async () => {
 		makeSQLiteRetryBudgetStore(first)
@@ -460,9 +504,9 @@ describe.each([
 
 	it('scans active recovery records in bounded key order and validates their evidence', () => {
 		const store = makeSQLiteRetryBudgetStore(first)
-		store.acceptWork('a', 3, 0, 'two', 'ref', 4)
-		store.acceptWork('a', 3, 0, 'one', 'ref', 4)
-		store.acceptWork('b', 3, 0, 'one', 'ref', 4)
+		store.acceptWork('a', 3, 0, 'two', 'ref', 4, 100)
+		store.acceptWork('a', 3, 0, 'one', 'ref', 4, 100)
+		store.acceptWork('b', 3, 0, 'one', 'ref', 4, 100)
 		store.transitionWork('a', 'two', { type: 'claim', owner: 'owner' })
 		const one = store.nextActive()!
 		const two = store.nextActive(one)!
@@ -519,17 +563,17 @@ describe.each([
 		const store = makeSQLiteRetryBudgetStore(first)
 		const key = retryBudgetKey(identity)
 		first.exec("CREATE TRIGGER fail_work BEFORE INSERT ON retry_work BEGIN SELECT RAISE(ABORT, 'failure'); END")
-		expect(() => store.acceptWork(key, 3, 0, 'attempt', 'ref', 2)).toThrow()
+		expect(() => store.acceptWork(key, 3, 0, 'attempt', 'ref', 2, 100)).toThrow()
 		expect(store.get(key)).toBeUndefined()
 		expect(store.getWork(key, 'attempt')).toBeUndefined()
 		first.exec('DROP TRIGGER fail_work')
-		expect(store.acceptWork(key, 3, 0, 'attempt', 'ref', 2)).toEqual({ status: 'accepted', count: 1 })
+		expect(store.acceptWork(key, 3, 0, 'attempt', 'ref', 2, 100)).toEqual({ status: 'accepted', count: 1 })
 	})
 
 	it('never grants a send permit when the claim write fails', () => {
 		const store = makeSQLiteRetryBudgetStore(first)
 		const key = retryBudgetKey(identity)
-		store.acceptWork(key, 3, 0, 'attempt', 'ref', 2)
+		store.acceptWork(key, 3, 0, 'attempt', 'ref', 2, 100)
 		first.exec("CREATE TRIGGER fail_claim BEFORE UPDATE ON retry_work BEGIN SELECT RAISE(ABORT, 'failure'); END")
 		expect(() => store.transitionWork(key, 'attempt', { type: 'claim', owner: 'owner' })).toThrow()
 		expect(store.getWork(key, 'attempt')?.state).toEqual({ status: 'pending' })
@@ -541,7 +585,7 @@ describe.each([
 	it('classifies an abandoned attempted send as unknown without permitting replay', () => {
 		const store = makeSQLiteRetryBudgetStore(first)
 		const key = retryBudgetKey(identity)
-		store.acceptWork(key, 3, 0, 'attempt', 'ref', 2)
+		store.acceptWork(key, 3, 0, 'attempt', 'ref', 2, 100)
 		store.transitionWork(key, 'attempt', { type: 'claim', owner: 'old-owner' })
 		const restarted = makeSQLiteRetryBudgetStore(second)
 		expect(restarted.nextPending()).toBeUndefined()

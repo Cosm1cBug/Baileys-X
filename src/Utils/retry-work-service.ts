@@ -12,6 +12,7 @@ export type RetryWorkObservation =
 export type RetryWorkServiceOptions = {
 	limit: number
 	maxActive: number
+	maxRetained: number
 	/** Synchronous, identifier-free observation; exceptions do not alter committed work. */
 	observe?: (event: RetryWorkObservation) => void
 }
@@ -30,6 +31,10 @@ export class RetryWorkService {
 		if (!Number.isSafeInteger(options.limit) || options.limit < 0) throw new Error('Invalid retry work limit')
 		if (!Number.isSafeInteger(options.maxActive) || options.maxActive < 1 || options.maxActive > 1000000) {
 			throw new Error('Invalid retry work capacity')
+		}
+
+		if (!Number.isSafeInteger(options.maxRetained) || options.maxRetained < 1 || options.maxRetained > 100000000) {
+			throw new Error('Invalid retry evidence capacity')
 		}
 
 		this.options = { ...options }
@@ -61,7 +66,8 @@ export class RetryWorkService {
 				input.initial,
 				input.token,
 				input.workRef,
-				this.options.maxActive
+				this.options.maxActive,
+				this.options.maxRetained
 			)
 		)
 		this.observe({ operation: 'accept', result: result.status })

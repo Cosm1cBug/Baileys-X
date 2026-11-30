@@ -5,7 +5,9 @@ const db = await openRetryTestDatabase(process.argv[2])
 db.exec('PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000')
 const store = makeSQLiteRetryBudgetStore(db)
 if (process.argv[3] === 'accept') {
-	console.log(store.acceptWork('shared-work', 3, 0, 'attempt', 'reference', 4).status)
+	console.log(store.acceptWork('shared-work', 3, 0, 'attempt', 'reference', 4, 100).status)
+} else if (process.argv[3] === 'accept-capacity') {
+	console.log(store.acceptWork(process.argv[4], 3, 0, 'attempt', 'reference', 10, 2).status)
 } else if (process.argv[3] === 'claim') {
 	console.log(store.transitionWork('shared-work', 'attempt', { type: 'claim', owner: 'owner' }).sendPermit ? 'permit' : 'duplicate')
 } else if (process.argv[3] === 'crash-before-accept-commit') {
@@ -18,7 +20,7 @@ if (process.argv[3] === 'accept') {
 	db.prepare('INSERT INTO retry_work VALUES (?, ?, ?, ?, ?)').run('uncommitted', 'attempt', 'reference', 'pending', null)
 	process.kill(process.pid, 'SIGKILL')
 } else if (process.argv[3] === 'crash-after-accept') {
-	store.acceptWork('crash-work', 3, 0, 'attempt', 'reference', 4)
+	store.acceptWork('crash-work', 3, 0, 'attempt', 'reference', 4, 100)
 	process.kill(process.pid, 'SIGKILL')
 } else if (process.argv[3] === 'crash-after-claim') {
 	store.transitionWork('crash-work', 'attempt', { type: 'claim', owner: 'owner' })

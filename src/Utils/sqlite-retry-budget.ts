@@ -9,8 +9,9 @@ export type SQLiteRetryWorkStore = RetryBudgetReplayStore & {
 		initial: number,
 		token: string,
 		workRef: string,
-		maxActive: number
-	): { status: 'accepted' | 'duplicate' | 'exhausted' | 'full'; count: number }
+		maxActive: number,
+		maxRetained: number
+	): { status: 'accepted' | 'duplicate' | 'exhausted' | 'full' | 'retention-full'; count: number }
 	getWork(key: string, token: string): SQLiteRetryWork | undefined
 	nextPending(): SQLiteRetryWork | undefined
 	/** One active item after the cursor; repeat scans because concurrent changes are not a snapshot. */
@@ -119,6 +120,29 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): SQLit
 	const updateWork = db.prepare('UPDATE retry_work SET status = ?, owner = ? WHERE budget_key = ? AND token = ?')
 	const insertWorkPolicy = db.prepare("INSERT OR IGNORE INTO retry_work_policy (name, value) VALUES ('max_active', ?)")
 	const readWorkPolicy = db.prepare("SELECT value FROM retry_work_policy WHERE name = 'max_active'")
+	const insertRetentionPolicy = db.prepare(
+		"INSERT OR IGNORE INTO retry_work_policy (name, value) VALUES ('max_retained', ?)"
+	)
+	const readRetentionPolicy = db.prepare("SELECT value FROM retry_work_policy WHERE name = 'max_retained'")
+	const totalRetainedTokens = db.prepare('SELECT COUNT(*) AS total FROM retry_budget_attempt')
+	const totalRetainedWork = db.prepare('SELECT COUNT(*) AS total FROM retry_work')
+
+	const retentionFull = (maxRetained: number): boolean => {
+		const tokens = (totalRetainedTokens.get() as { total?: unknown } | undefined)?.total
+		const work = (totalRetainedWork.get() as { total?: unknown } | undefined)?.total
+		if (
+			typeof tokens !== 'number' ||
+			!Number.isSafeInteger(tokens) ||
+			tokens < 0 ||
+			typeof work !== 'number' ||
+			!Number.isSafeInteger(work) ||
+			work < 0
+		) {
+			throw new Error('Invalid retry evidence capacity')
+		}
+
+		return tokens >= maxRetained || work >= maxRetained
+	}
 
 	const read = (key: string): number | undefined => {
 		const row = select.get(key) as { attempts?: unknown } | undefined
@@ -264,10 +288,11 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): SQLit
 				throw error
 			}
 		},
-		acceptWork(key, limit, initial, token, workRef, maxActive) {
+		acceptWork(key, limit, initial, token, workRef, maxActive, maxRetained) {
 			if (
 				typeof key !== 'string' ||
 				!key ||
+				Buffer.byteLength(key) > 4096 ||
 				typeof token !== 'string' ||
 				!token ||
 				Buffer.byteLength(token) > 256 ||
@@ -280,7 +305,10 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): SQLit
 				initial < 0 ||
 				!Number.isSafeInteger(maxActive) ||
 				maxActive < 1 ||
-				maxActive > 1000000
+				maxActive > 1000000 ||
+				!Number.isSafeInteger(maxRetained) ||
+				maxRetained < 1 ||
+				maxRetained > 100000000
 			)
 				throw new Error('Invalid retry work acceptance')
 			db.exec('BEGIN IMMEDIATE')
@@ -293,6 +321,9 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): SQLit
 				insertWorkPolicy.run(maxActive)
 				const policy = readWorkPolicy.get() as { value?: unknown } | undefined
 				if (policy?.value !== maxActive) throw new Error('Retry work capacity mismatch')
+				insertRetentionPolicy.run(maxRetained)
+				const retentionPolicy = readRetentionPolicy.get() as { value?: unknown } | undefined
+				if (retentionPolicy?.value !== maxRetained) throw new Error('Retry evidence capacity mismatch')
 				if (selectAttempt.get(key, token)) {
 					const work = decodeWork(selectWork.get(key, token))
 					if (!work || work.workRef !== workRef || count === undefined) throw new Error('Contradictory retry work')
@@ -302,7 +333,7 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): SQLit
 
 				const current = count ?? initial
 				if (current >= limit) {
-					db.exec('ROLLBACK')
+					db.exec('COMMIT')
 					return { status: 'exhausted', count: current }
 				}
 
@@ -310,8 +341,13 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): SQLit
 				if (typeof active !== 'number' || !Number.isSafeInteger(active) || active < 0)
 					throw new Error('Invalid retry work capacity')
 				if (active >= maxActive) {
-					db.exec('ROLLBACK')
+					db.exec('COMMIT')
 					return { status: 'full', count: current }
+				}
+
+				if (retentionFull(maxRetained)) {
+					db.exec('COMMIT')
+					return { status: 'retention-full', count: current }
 				}
 
 				if (!evidence.attemptMode) insertIntegrity.run(key)
@@ -383,6 +419,16 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): SQLit
 				if (count >= limit) {
 					db.exec('COMMIT')
 					return { status: 'exhausted', count }
+				}
+
+				const retentionPolicy = readRetentionPolicy.get() as { value?: unknown } | undefined
+				if (retentionPolicy !== undefined) {
+					const maximum = retentionPolicy.value
+					if (typeof maximum !== 'number' || !Number.isSafeInteger(maximum) || maximum < 1 || maximum > 100000000) {
+						throw new Error('Invalid retry evidence capacity')
+					}
+
+					if (retentionFull(maximum)) throw new Error('Retry evidence capacity exhausted')
 				}
 
 				count++

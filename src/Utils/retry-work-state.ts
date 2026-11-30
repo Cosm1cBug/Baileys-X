@@ -1,6 +1,9 @@
 /** Driver-neutral durable work contract. Tokens and keys must be established before use. */
 export type RetryWork = { key: string; token: string; workRef: string; state: RetryWorkState }
-export type RetryWorkAcceptance = { status: 'accepted' | 'duplicate' | 'exhausted' | 'full'; count: number }
+export type RetryWorkAcceptance = {
+	status: 'accepted' | 'duplicate' | 'exhausted' | 'full' | 'retention-full'
+	count: number
+}
 type MaybePromise<T> = T | Promise<T>
 export type RetryWorkStore = {
 	acceptWork(
@@ -9,7 +12,8 @@ export type RetryWorkStore = {
 		initial: number,
 		token: string,
 		workRef: string,
-		maxActive: number
+		maxActive: number,
+		maxRetained: number
 	): MaybePromise<RetryWorkAcceptance>
 	getWork(key: string, token: string): MaybePromise<RetryWork | undefined>
 	/** A keyset scan is not a consistent snapshot across calls. */

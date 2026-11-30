@@ -149,10 +149,20 @@ across calls; recovery must repeat passes and serialize its operational policy.
 Neither scanning nor classifying an attempt fences its owner. Work references are
 opaque and not validated against actual messages. The adapter does not derive
 protocol tokens or normalize identities. Existing tokenized attempts cannot be
-implicitly converted to work records. Older writers are not fenced. Terminal work
-and tokens are retained indefinitely, so the active limit is not an aggregate
-storage bound. Cross-checks detect a work/token mismatch but cannot detect
-coordinated equal-count substitutions or loss of all evidence. These APIs are not
+implicitly converted to work records. Older writers are not fenced. A shared
+`maxRetained` policy caps the number of attempt-token rows and work rows each;
+counts are checked inside the write transaction across keys and processes. When
+full, new work is rejected without pruning evidence or charging the budget;
+duplicates and terminal transitions still work. Once the policy is activated,
+this version's `consumeOnce` also fails closed at the cap. The policy is set by
+the first work-acceptance call, even when that call is full or exhausted; all
+workers must use identical policy values. Older binaries, direct database writes,
+and `consumeOnce` before policy activation are not fenced. Existing evidence may
+already exceed the cap; no existing rows are deleted. This bounds rows, not all
+SQLite bytes or legacy counter rows, and is not an aggregate time-based rate
+limit. Global counts scan retained rows during writes and may be expensive.
+Cross-checks detect a work/token mismatch but cannot detect coordinated
+substitutions, deleted policies, or loss of all evidence. These APIs are not
 wired into socket replay.
 
 Pending work may be enumerated after restart; an attempted item is not automatically
