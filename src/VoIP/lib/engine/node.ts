@@ -205,6 +205,11 @@ export class WhatsAppVoipNode {
   getSenderSsrc(): number { return this.#senderSsrc >>> 0; }
   getExpectedPeerSsrcs(): number[] { return [...this.#e2eExpectedPeerSsrcs]; }
 
+  /** Local engine media-pipeline availability, not remote compatibility or call readiness. */
+  getVideoCapabilities(): { send: boolean; receive: boolean } {
+    return { send: false, receive: false };
+  }
+
   getMediaStats() {
     const media = this.#mediaPipeline?.getStats();
     if (media) {
