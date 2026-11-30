@@ -1668,13 +1668,15 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 
 	const sendMessagesAgain = (key: WAMessageKey, ids: string[], retryNode: BinaryNode, receiptNode: BinaryNode) => {
 		const remoteJid = key.remoteJid!
-		const preparedRetries = ids.map(id => messageRetryCoordinator.prepareRetry(remoteJid, id))
+		// A repeated item in one receipt represents the same message, not another attempt.
+		const uniqueIds = [...new Set(ids)]
+		const preparedRetries = uniqueIds.map(id => messageRetryCoordinator.prepareRetry(remoteJid, id))
 		// Session state is participant-scoped, so serialize the pre-check, session
 		// preparation and resend together, even across sockets sharing this cache.
 		return resendLocks
 			.mutex(key.participant!, () =>
-				messageRetryCoordinator.withMessageLocks(remoteJid, ids, () =>
-					sendMessagesAgainPrepared(key, ids, retryNode, receiptNode, preparedRetries)
+				messageRetryCoordinator.withMessageLocks(remoteJid, uniqueIds, () =>
+					sendMessagesAgainPrepared(key, uniqueIds, retryNode, receiptNode, preparedRetries)
 				)
 			)
 			.finally(() => {
