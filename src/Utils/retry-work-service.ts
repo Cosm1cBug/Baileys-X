@@ -1,8 +1,14 @@
 import type { RetryWork, RetryWorkAcceptance, RetryWorkStore, RetryWorkTransition } from './retry-work-state'
 
+/** Matching retained evidence is ambiguous: it may be a duplicate or a new request that reused an identity. */
+export type RetryWorkServiceAcceptance = {
+	status: Exclude<RetryWorkAcceptance['status'], 'duplicate'> | 'ambiguous'
+	count: number
+}
+
 /** Identifier-free operation observations. Events count calls, not necessarily unique work items. */
 export type RetryWorkObservation =
-	| { operation: 'accept'; result: RetryWorkAcceptance['status'] }
+	| { operation: 'accept'; result: RetryWorkServiceAcceptance['status'] }
 	| { operation: 'claim'; result: 'permitted' | 'duplicate' }
 	| { operation: 'finish'; result: 'succeeded' | 'failed' }
 	| { operation: 'cancel'; result: 'cancelled' }
@@ -57,8 +63,18 @@ export class RetryWorkService {
 		}
 	}
 
-	/** initial must be derived from a separately fenced migration, not assumed to be zero for existing state. */
-	async accept(input: { key: string; token: string; workRef: string; initial: number }): Promise<RetryWorkAcceptance> {
+	/**
+	 * A matching token is reported as ambiguous, not accepted again. This does not
+	 * cancel the originally accepted pending work. The token must still come from
+	 * validated protocol evidence; this policy cannot detect different tokens for
+	 * the same receipt. Initial requires a separately fenced migration.
+	 */
+	async accept(input: {
+		key: string
+		token: string
+		workRef: string
+		initial: number
+	}): Promise<RetryWorkServiceAcceptance> {
 		const result = await this.run('accept', () =>
 			this.store.acceptWork(
 				input.key,
@@ -70,8 +86,12 @@ export class RetryWorkService {
 				this.options.maxRetained
 			)
 		)
-		this.observe({ operation: 'accept', result: result.status })
-		return result
+		const decision: RetryWorkServiceAcceptance = {
+			status: result.status === 'duplicate' ? 'ambiguous' : result.status,
+			count: result.count
+		}
+		this.observe({ operation: 'accept', result: decision.status })
+		return decision
 	}
 
 	/** True only for the first durably committed claim. This service performs no network operation. */

@@ -22,6 +22,13 @@ gates below are met and the end-to-end regression suite passes.
 - Acceptance consumes budget once; send outcomes are separate. Do not refund on
   encryption, network or socket failure. Recovery must not manufacture a new
   token or charge the same accepted attempt again.
+- User-selected conservative policy: if retained evidence matches an incoming
+  attempt but cannot distinguish a replay from a genuinely new request, do not
+  create another charge or work item; report it as `ambiguous`. This may suppress
+  a legitimate retry after requester state loss. The originally accepted pending
+  work remains eligible for its one committed claim; ambiguity does not cancel
+  it or grant another send permit. This policy does not establish a token format
+  and cannot detect a replay that yields a different token.
 - Define a protocol-supported replay horizon before any token pruning. Retain
   enough durable evidence that cleanup cannot reopen a consumed budget. Enforce
   both per-key and aggregate retry limits and bound token storage and queues.
@@ -149,7 +156,9 @@ same SQLite tests run against better-sqlite3 and, where available, node:sqlite,
 including separate-process writers. Native driver dependencies remain optional
 for consumers. The experimental `RetryWorkService` wraps the driver-neutral
 store for acceptance, claims, outcomes, cancellation and one-at-a-time recovery
-inspection. It accepts pre-established opaque keys and tokens; it does not derive
+inspection. A matching store token is reported by the service as `ambiguous`
+and via an identifier-free observation; it is not accepted again. It accepts
+pre-established opaque keys and tokens; it does not derive
 or validate protocol identity, migrate existing budgets, send messages, or fence
 owners. Its identifier-free synchronous observations count operations, including
 idempotent calls; errors include invalid transitions as well as storage failures.

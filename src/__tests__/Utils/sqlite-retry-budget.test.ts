@@ -413,7 +413,7 @@ describe.each([
 		const b = new RetryWorkService(makeSQLiteRetryBudgetStore(second), { limit: 2, maxActive: 2, maxRetained: 100 })
 		const input = { key: 'service-key', token: 'token', workRef: 'reference', initial: 0 }
 		const outcomes = await Promise.all([a.accept(input), b.accept(input)])
-		expect(outcomes.map(result => result.status).sort()).toEqual(['accepted', 'duplicate'])
+		expect(outcomes.map(result => result.status).sort()).toEqual(['accepted', 'ambiguous'])
 		expect((await b.inspectNext())?.state.status).toBe('pending')
 		const claims = await Promise.all([
 			a.claim(input.key, input.token, 'owner'),
@@ -425,6 +425,31 @@ describe.each([
 		expect(await b.inspectNext()).toBeUndefined()
 		expect(makeSQLiteRetryBudgetStore(second).get(input.key)).toBe(1)
 		await expect(b.claim(input.key, input.token, 'other')).rejects.toThrow()
+	})
+
+	it('reports ambiguous repeats without new work before and after claim, failure, and restart', async () => {
+		const events: string[] = []
+		const options = {
+			limit: 3,
+			maxActive: 2,
+			maxRetained: 100,
+			observe: (event: { operation: string; result?: string }) => {
+				if (event.operation === 'accept') events.push(event.result!)
+			}
+		}
+		const input = { key: 'sensitive-key', token: 'sensitive-token', workRef: 'ref', initial: 0 }
+		const firstService = new RetryWorkService(makeSQLiteRetryBudgetStore(first), options)
+		expect(await firstService.accept(input)).toEqual({ status: 'accepted', count: 1 })
+		expect(await firstService.accept(input)).toEqual({ status: 'ambiguous', count: 1 })
+		expect((await firstService.claim(input.key, input.token, 'owner')).sendPermit).toBe(true)
+		const restarted = new RetryWorkService(makeSQLiteRetryBudgetStore(second), options)
+		expect(await restarted.accept(input)).toEqual({ status: 'ambiguous', count: 1 })
+		expect((await restarted.claim(input.key, input.token, 'owner')).sendPermit).toBe(false)
+		await restarted.finish(input.key, input.token, 'owner', 'failed')
+		expect(await firstService.accept(input)).toEqual({ status: 'ambiguous', count: 1 })
+		expect(makeSQLiteRetryBudgetStore(second).get(input.key)).toBe(1)
+		expect(await restarted.inspectNext()).toBeUndefined()
+		expect(events).toEqual(['accepted', 'ambiguous', 'ambiguous', 'ambiguous'])
 	})
 
 	it('bounds retained evidence without pruning and preserves duplicate decisions at capacity', () => {
