@@ -25,7 +25,8 @@ export type RetryBudgetAtomicStore = {
  * attempt for this key; this interface does not define protocol semantics.
  * Only accepted attempts are recorded, before any network operation. A failure
  * after commit will not permit the same token to consume or send again. Older
- * counters have no token history, and ordinary apply/consume bypass this method.
+ * counters have no token history; stores must specify whether ordinary consume
+ * is blocked once attempt mode is active. Older writers may ignore this policy.
  * SQLite stores tokens verbatim; do not include secrets or sensitive payloads.
  */
 export type RetryBudgetReplayStore = RetryBudgetAtomicStore & {

@@ -188,6 +188,9 @@ describeSQLite('SQLite retry budgets', () => {
 		)
 		expect(() => store.consumeOnce(key, 3, 0, 'attempt')).toThrow()
 		expect(store.get(key)).toBeUndefined()
+		expect(
+			first.prepare('SELECT budget_key FROM retry_budget_attempt_mode WHERE budget_key = ?').get(key)
+		).toBeUndefined()
 		first.exec('DROP TRIGGER reject_token')
 		expect(store.consumeOnce(key, 3, 0, 'attempt')).toEqual({ status: 'accepted', count: 1 })
 	})
@@ -221,7 +224,8 @@ describeSQLite('SQLite retry budgets', () => {
 		const restartedBudget = new RetryBudget(cache(), 3, undefined, restartedStore)
 		expect(await restartedBudget.peek(identity)).toEqual({ accepted: true, count: 2 })
 		expect(restartedStore.consumeOnce(key, 3, 0, 'attempt')).toEqual({ status: 'accepted', count: 3 })
-		expect(await restartedBudget.consume(identity)).toEqual({ accepted: false, count: 3 })
+		await expect(restartedBudget.consume(identity)).rejects.toThrow('requires an attempt token')
+		expect(await restartedBudget.consumeOnce(identity, 'next')).toEqual({ status: 'exhausted', count: 3 })
 	})
 
 	it('fails closed when a counter is lower than retained accepted-token evidence', async () => {
@@ -235,6 +239,39 @@ describeSQLite('SQLite retry budgets', () => {
 		await expect(budget.consume(identity)).rejects.toThrow('inconsistent retry budget')
 		await expect(budget.consumeOnce(identity, 'third')).rejects.toThrow('inconsistent retry budget')
 		expect(store.get(key)).toBe(1)
+	})
+
+	it('does not let ordinary consume bypass an activated attempt budget', async () => {
+		const store = makeSQLiteRetryBudgetStore(first)
+		const budget = new RetryBudget(cache(), 3, undefined, store)
+		expect(await budget.consumeOnce(identity, 'attempt')).toEqual({ status: 'accepted', count: 1 })
+		expect(await budget.peek(identity)).toEqual({ accepted: true, count: 1 })
+		await expect(budget.consume(identity)).rejects.toThrow('requires an attempt token')
+		expect(await budget.consumeOnce(identity, 'attempt')).toEqual({ status: 'duplicate', count: 1 })
+		expect(await budget.consumeOnce(identity, 'next')).toEqual({ status: 'accepted', count: 2 })
+	})
+
+	it('blocks unkeyed consumption even when attempt mode first sees an exhausted budget', async () => {
+		const store = makeSQLiteRetryBudgetStore(first)
+		const key = retryBudgetKey(identity)
+		expect(store.consumeOnce(key, 0, 0, 'attempt')).toEqual({ status: 'exhausted', count: 0 })
+		const budget = new RetryBudget(cache(), 3, undefined, makeSQLiteRetryBudgetStore(second))
+		await expect(budget.consume(identity)).rejects.toThrow('requires an attempt token')
+		first.prepare('DELETE FROM retry_budget WHERE budget_key = ?').run(key)
+		await expect(budget.peek(identity)).rejects.toThrow('no budget counter')
+	})
+
+	it('treats pre-marker token records as attempt-mode evidence', async () => {
+		const store = makeSQLiteRetryBudgetStore(first)
+		const key = retryBudgetKey(identity)
+		expect(store.consumeOnce(key, 3, 0, 'old-attempt')).toEqual({ status: 'accepted', count: 1 })
+		first.prepare('DELETE FROM retry_budget_attempt_mode WHERE budget_key = ?').run(key)
+		const budget = new RetryBudget(cache(), 3, undefined, makeSQLiteRetryBudgetStore(second))
+		await expect(budget.consume(identity)).rejects.toThrow('requires an attempt token')
+		expect(await budget.consumeOnce(identity, 'old-attempt')).toEqual({ status: 'duplicate', count: 1 })
+		first.prepare('DELETE FROM retry_budget WHERE budget_key = ?').run(key)
+		first.prepare('DELETE FROM retry_budget_attempt WHERE budget_key = ?').run(key)
+		await expect(budget.peek(identity)).rejects.toThrow('no budget counter')
 	})
 
 	it('validates attempt tokens before changing the budget', () => {
