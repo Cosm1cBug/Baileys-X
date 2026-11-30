@@ -74,6 +74,17 @@ is not suitable for device-specific retry identities.
   decode as `NaN`. It must not be used alone to validate retry identity evidence.
   The existing raw v2 budget key distinguishes PN and LID aliases. These local
   counterexamples are also covered by the evidence tests.
+- `LIDMappingStore` caches mappings independently per instance. A PN-to-LID
+  remap can leave a second instance using the old forward value, while the old
+  LID reverse mapping can still resolve to that PN. The evidence test reproduces
+  this with two stores and shared backing keys. Its current `getPNForLID` path
+  also returns no mapping for `@hosted.lid` inputs. These are implementation
+  observations, not proof that a remap is valid protocol behavior.
+- A public [whatsmeow hosted-device retry report](https://github.com/tulir/whatsmeow/issues/1302)
+  includes a redacted device-specific `@hosted.lid` receipt and describes a
+  failure after rewriting its domain to `@lid`. This is a user report, not an
+  authoritative protocol specification; it reinforces that hosted domains and
+  device identifiers must not be discarded without evidence.
 - Protocol documentation or representative, privacy-safe traces must establish
   whether duplicate delivery preserves a stable receipt identifier; how new
   attempts remain distinguishable after requester restart/cache loss; how IDs,
