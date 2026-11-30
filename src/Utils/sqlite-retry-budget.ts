@@ -34,7 +34,7 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): Retry
 	const initDeadline = db.prepare('INSERT OR IGNORE INTO retry_budget_meta (name, value) VALUES (?, ?)')
 	const readDeadline = db.prepare('SELECT value FROM retry_budget_meta WHERE name = ?')
 	const selectAttempt = db.prepare('SELECT 1 AS present FROM retry_budget_attempt WHERE budget_key = ? AND token = ?')
-	const selectAnyAttempt = db.prepare('SELECT 1 AS present FROM retry_budget_attempt WHERE budget_key = ? LIMIT 1')
+	const countAttempts = db.prepare('SELECT COUNT(*) AS total FROM retry_budget_attempt WHERE budget_key = ?')
 	const insertAttempt = db.prepare('INSERT INTO retry_budget_attempt (budget_key, token) VALUES (?, ?)')
 
 	const read = (key: string): number | undefined => {
@@ -46,6 +46,19 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): Retry
 		}
 
 		return value
+	}
+
+	// Must be called inside the same write transaction that initializes or changes the budget.
+	const validateEvidence = (key: string, count: number | undefined) => {
+		const row = countAttempts.get(key) as { total?: unknown } | undefined
+		const total = row?.total
+		if (typeof total !== 'number' || !Number.isSafeInteger(total) || total < 0) {
+			throw new Error('Invalid retry attempt evidence')
+		}
+
+		if (count === undefined && total > 0) throw new Error('Retry attempts have no budget counter')
+		if (count !== undefined && total > count)
+			throw new Error('inconsistent retry budget: counter below attempt evidence')
 	}
 
 	return {
@@ -78,6 +91,7 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): Retry
 			db.exec('BEGIN IMMEDIATE')
 			try {
 				let count = read(key)
+				validateEvidence(key, count)
 				if (selectAttempt.get(key, token)) {
 					if (count === undefined) throw new Error('Retry attempt has no budget counter')
 					db.exec('COMMIT')
@@ -85,7 +99,6 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): Retry
 				}
 
 				if (count === undefined) {
-					if (selectAnyAttempt.get(key)) throw new Error('Retry attempts have no budget counter')
 					count = initial
 					insert.run(key, count)
 				}
@@ -112,8 +125,8 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): Retry
 			db.exec('BEGIN IMMEDIATE')
 			try {
 				let count = read(key)
+				validateEvidence(key, count)
 				if (count === undefined) {
-					if (selectAnyAttempt.get(key)) throw new Error('Retry attempts have no budget counter')
 					count = initial
 					insert.run(key, count)
 				}

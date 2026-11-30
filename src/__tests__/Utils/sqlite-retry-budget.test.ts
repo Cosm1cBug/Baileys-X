@@ -224,6 +224,19 @@ describeSQLite('SQLite retry budgets', () => {
 		expect(await restartedBudget.consume(identity)).toEqual({ accepted: false, count: 3 })
 	})
 
+	it('fails closed when a counter is lower than retained accepted-token evidence', async () => {
+		const store = makeSQLiteRetryBudgetStore(first)
+		const key = retryBudgetKey(identity)
+		expect(store.consumeOnce(key, 3, 0, 'first')).toEqual({ status: 'accepted', count: 1 })
+		expect(store.consumeOnce(key, 3, 0, 'second')).toEqual({ status: 'accepted', count: 2 })
+		first.prepare('UPDATE retry_budget SET attempts = ? WHERE budget_key = ?').run(1, key)
+		const budget = new RetryBudget(cache(), 3, undefined, makeSQLiteRetryBudgetStore(second))
+		await expect(budget.peek(identity)).rejects.toThrow('inconsistent retry budget')
+		await expect(budget.consume(identity)).rejects.toThrow('inconsistent retry budget')
+		await expect(budget.consumeOnce(identity, 'third')).rejects.toThrow('inconsistent retry budget')
+		expect(store.get(key)).toBe(1)
+	})
+
 	it('validates attempt tokens before changing the budget', () => {
 		const store = makeSQLiteRetryBudgetStore(first)
 		const key = retryBudgetKey(identity)
