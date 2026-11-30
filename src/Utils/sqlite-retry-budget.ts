@@ -113,6 +113,7 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): Retry
 			try {
 				let count = read(key)
 				if (count === undefined) {
+					if (selectAnyAttempt.get(key)) throw new Error('Retry attempts have no budget counter')
 					count = initial
 					insert.run(key, count)
 				}

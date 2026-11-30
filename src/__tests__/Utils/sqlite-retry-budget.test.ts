@@ -165,6 +165,65 @@ describeSQLite('SQLite retry budgets', () => {
 		expect(store.get(key)).toBeUndefined()
 	})
 
+	it('does not recreate an exhausted counter with retained tokens through peek or consume', async () => {
+		const firstStore = makeSQLiteRetryBudgetStore(first)
+		const secondStore = makeSQLiteRetryBudgetStore(second)
+		const key = retryBudgetKey(identity)
+		expect(firstStore.consumeOnce(key, 2, 0, 'attempt-1')).toEqual({ status: 'accepted', count: 1 })
+		expect(firstStore.consumeOnce(key, 2, 0, 'attempt-2')).toEqual({ status: 'accepted', count: 2 })
+		first.prepare('DELETE FROM retry_budget WHERE budget_key = ?').run(key)
+
+		const budget = new RetryBudget(cache(), 2, undefined, secondStore)
+		await expect(budget.peek(identity)).rejects.toThrow('no budget counter')
+		await expect(budget.consume(identity)).rejects.toThrow('no budget counter')
+		expect(() => firstStore.consumeOnce(key, 2, 0, 'attempt-3')).toThrow('no budget counter')
+		expect(firstStore.get(key)).toBeUndefined()
+	})
+
+	it('rolls back when inserting an attempt token fails', () => {
+		const store = makeSQLiteRetryBudgetStore(first)
+		const key = retryBudgetKey(identity)
+		first.exec(
+			"CREATE TRIGGER reject_token BEFORE INSERT ON retry_budget_attempt BEGIN SELECT RAISE(ABORT, 'failure'); END"
+		)
+		expect(() => store.consumeOnce(key, 3, 0, 'attempt')).toThrow()
+		expect(store.get(key)).toBeUndefined()
+		first.exec('DROP TRIGGER reject_token')
+		expect(store.consumeOnce(key, 3, 0, 'attempt')).toEqual({ status: 'accepted', count: 1 })
+	})
+
+	it('preserves the budget when an attempt record is removed', () => {
+		const store = makeSQLiteRetryBudgetStore(first)
+		const key = retryBudgetKey(identity)
+		expect(store.consumeOnce(key, 1, 0, 'attempt')).toEqual({ status: 'accepted', count: 1 })
+		first.prepare('DELETE FROM retry_budget_attempt WHERE budget_key = ? AND token = ?').run(key, 'attempt')
+		expect(store.consumeOnce(key, 1, 0, 'attempt')).toEqual({ status: 'exhausted', count: 1 })
+	})
+
+	it('retains a migrated legacy count across a failed attempt and a new connection', async () => {
+		const oldCache = cache(new Map<string, unknown>([['id:peer', 2]]))
+		const firstStore = makeSQLiteRetryBudgetStore(first)
+		const firstBudget = new RetryBudget(
+			oldCache,
+			3,
+			makeLegacyRetryBudgetInitializer(oldCache, 100, () => 1),
+			firstStore
+		)
+		expect(await firstBudget.peek(identity)).toEqual({ accepted: true, count: 2 })
+		const key = retryBudgetKey(identity)
+		first.exec(
+			"CREATE TRIGGER reject_token BEFORE INSERT ON retry_budget_attempt BEGIN SELECT RAISE(ABORT, 'failure'); END"
+		)
+		expect(() => firstStore.consumeOnce(key, 3, 0, 'attempt')).toThrow()
+		first.exec('DROP TRIGGER reject_token')
+
+		const restartedStore = makeSQLiteRetryBudgetStore(second)
+		const restartedBudget = new RetryBudget(cache(), 3, undefined, restartedStore)
+		expect(await restartedBudget.peek(identity)).toEqual({ accepted: true, count: 2 })
+		expect(restartedStore.consumeOnce(key, 3, 0, 'attempt')).toEqual({ status: 'accepted', count: 3 })
+		expect(await restartedBudget.consume(identity)).toEqual({ accepted: false, count: 3 })
+	})
+
 	it('validates attempt tokens before changing the budget', () => {
 		const store = makeSQLiteRetryBudgetStore(first)
 		const key = retryBudgetKey(identity)
