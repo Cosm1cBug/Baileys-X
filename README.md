@@ -1686,6 +1686,12 @@ manually. Everything is also exported individually from
 `baileys/lib/VoIP/index.js` (`WhatsAppVoipNode`, `buildOfferStanza`,
 `extractOfferEnc`, SRTP/WARP helpers, …).
 
+`calling.voip.getVideoCapabilities()` reports the local engine's video media
+pipeline availability. Both `send` and `receive` are currently `false`: the
+existing video types and signaling flags do not implement video transmission or
+rendering. This method does not test FFmpeg, the relay, or the remote client and
+does not change existing signaling behavior.
+
 Outgoing audio is decoded incrementally and paced rather than buffering the entire
 source. A finite source is reopened and decoded again when it ends; device and
 network inputs must therefore tolerate reopening. Sender failures are available
