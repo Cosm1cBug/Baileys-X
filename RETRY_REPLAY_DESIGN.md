@@ -61,6 +61,47 @@ A raw `count`-based token and the correct alias merge are therefore **candidates
 for investigation, not approved wire semantics**. Do not infer a safe expiry
 period from the TTL of a cache or from another implementation's message retention.
 
+## Phase 1 transition contract (proposed, not integrated)
+
+`src/Utils/retry-work-state.ts` models these transitions as a pure function with
+unit tests. It is not a durable ledger, does not claim work atomically, and is
+not wired to the socket. Its send permit is only provisional until a storage
+transaction commits; external fencing cannot be verified by the model.
+
+The caller may act only after the atomic storage transaction commits. A newly
+accepted token creates exactly one `pending` work item in the same transaction as
+its budget charge. Duplicate acceptance must return the existing item without a
+second charge or a second work item. The item contains a bounded durable work
+reference; token/identity derivation and reference storage are separate gates.
+
+- `pending` → `attempted(owner)`: one worker wins an atomic claim and only that
+  newly committed transition grants permission to begin a send. A repeated claim,
+  even by the same owner, does not grant permission to send again. A competing
+  owner cannot claim an attempted item.
+- `attempted(owner)` → `succeeded` or `failed`: only the recorded owner may
+  commit the outcome. Repeating the identical outcome is a no-op; contradictory
+  outcomes fail closed. Neither transition alters the consumed budget.
+- `pending` → `cancelled`: allowed before an attempt, including revocation or
+  shutdown policy. Cancellation never refunds the charge. A repeated cancellation
+  is a no-op; an attempted item cannot be cancelled as though no send began.
+- `attempted(owner)` → `unknown`: a recovery operator may classify an abandoned
+  claim only after externally fencing the owner so it cannot send or commit an
+  outcome. A lease timeout alone is not fencing. The state machine cannot itself
+  verify an external fence. `unknown` is terminal for automatic sending: an
+  explicit reconciliation policy is required. The same unknown classification is
+  idempotent; a stale owner cannot overwrite it with success or failure.
+- `succeeded`, `failed`, `unknown`, and `cancelled` are terminal for this model;
+  recovery does not automatically send them again or create another token. Failed
+  work requires explicit operational handling rather than a refund. A network
+  failure can be ambiguous and must not be interpreted as proof of non-delivery.
+
+Pending work may be enumerated after restart; an attempted item is not automatically
+reclaimed. A durable implementation must serialize claims and outcomes across
+processes, reject invalid or corrupt transitions, bound pending/attempted work, and
+persist the work reference with acceptance. No external side effect is atomic with
+SQLite. If an implementation returns an uncommitted transition as a send permit,
+these rules do not hold.
+
 ## Required outcome model
 
 The durable ledger must separate at least:
