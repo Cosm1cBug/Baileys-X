@@ -271,6 +271,27 @@ describe('socket retry budget integration', () => {
 		}
 	})
 
+	it('charges each message only once when a single retry receipt repeats IDs', async () => {
+		const { store, values } = memoryStore()
+		const socket = setup(store, 5)
+		try {
+			const receipt = makeReceipt()
+			const retry = (receipt.content as BinaryNode[])[0]!
+			retry.content = [
+				{ tag: 'item', attrs: { id } },
+				{ tag: 'item', attrs: { id: 'second-id' } },
+				{ tag: 'item', attrs: { id: 'second-id' } }
+			]
+			await socket.handlers.get('CB:receipt')!(receipt)
+			expect(socket.relayMessage).toHaveBeenCalledTimes(2)
+			for (const messageId of [id, 'second-id']) {
+				expect(values.get(retryBudgetKey({ chat, messageId, participant, direction: 'outgoing' }))).toBe(1)
+			}
+		} finally {
+			await socket.close()
+		}
+	})
+
 	it('keeps a consumed budget after a relay failure and surfaces the failure', async () => {
 		const { store, values } = memoryStore()
 		const socket = setup(store, 1)
