@@ -49,8 +49,14 @@ export interface RelaySetupCtx {
     onAudioPlaybackData?: (samples: Float32Array) => void;
   };
   log: (level: string, msg: string) => void;
-  /** Called by startPipeline when the async pipeline is ready. */
-  onMediaPipelineReady?: (p: MediaPipeline) => void;
+  /** Register the pipeline before asynchronous startup so reset can stop it. */
+  onMediaPipelineCreated?: (p: MediaPipeline) => void;
+  onMediaPipelineFailed?: (p: MediaPipeline, error: unknown) => void;
+  onAudioSendError?: (error: Error) => void;
+  onAudioReceiveError?: (error: Error) => void;
+  isMediaCurrent?: () => boolean;
+  activateRelayGeneration?: () => () => boolean;
+  isRelayCurrent?: () => boolean;
 }
 
 export function applyTransport(ctx: RelaySetupCtx, callId: string, relayInfo?: RelayInfo): void {
@@ -127,6 +133,8 @@ export function spawnControllers(ctx: RelaySetupCtx, callId: string, relay: Rela
   const eps = t.te.length > 0 ? t.te : t.te2;
   if (eps.length === 0) return;
 
+  const isRelayCurrent = ctx.activateRelayGeneration?.();
+  ctx.isRelayCurrent = isRelayCurrent;
   disposeControllers(ctx);
   let primaryReady = false;
 
@@ -160,6 +168,7 @@ export function spawnControllers(ctx: RelaySetupCtx, callId: string, relay: Rela
 
     const isPrimary = i === 0;
     ctrl.on("ready", () => {
+      if (isRelayCurrent && !isRelayCurrent()) return;
       ctx.log("log", `relay-controller ${ctrl.id} READY`);
       traceMarker("relay_controller_ready", { callId, id: ctrl.id });
       if (ctx.mediaPipeline && isPrimary) {
@@ -177,6 +186,7 @@ export function spawnControllers(ctx: RelaySetupCtx, callId: string, relay: Rela
     });
 
     ctrl.on("allocate_error", ({ id, code, reason }) => {
+      if (isRelayCurrent && !isRelayCurrent()) return;
       ctx.log("warn", `relay-controller ${id} allocate rejected (code=${code}): ${reason}`);
       traceMarker("relay_allocate_error", { callId, id, code, reason });
       if (ctx.mediaPipeline) {
@@ -198,7 +208,9 @@ export function spawnControllers(ctx: RelaySetupCtx, callId: string, relay: Rela
   }
 }
 
-async function startPipeline(ctx: RelaySetupCtx, ctrl: RelayController): Promise<void> {
+export async function startPipeline(ctx: RelaySetupCtx, ctrl: RelayController): Promise<void> {
+  if (ctx.isMediaCurrent && !ctx.isMediaCurrent()) return;
+  if (ctx.isRelayCurrent && !ctx.isRelayCurrent()) return;
   if (ctx.mediaPipeline) return;
   if (!ctx.uplinkSrtp || !ctx.downlinkSrtp) return;
   if (!ctx.engineSendCallback) return;
@@ -217,12 +229,29 @@ async function startPipeline(ctx: RelaySetupCtx, ctrl: RelayController): Promise
     initialSequenceNumber: 1,
     initialTimestamp: (randomBytes(2).readUInt16BE(0) >>> 0) & 0x7fff,
     targets: [{ ip: ctrl.ip, port: ctrl.port }],
-    send: (pkt, ip, port) => { ctx.rtpStats.sent += 1; ctx.engineSendCallback?.(pkt, ip, port); },
+    send: (pkt, ip, port) => { ctx.rtpStats.sent += 1; return ctx.engineSendCallback?.(pkt, ip, port); },
     onAudioPlaybackData: (samples) => ctx.callbacks.onAudioPlaybackData?.(samples),
+    onAudioSendError: (error) => {
+      ctx.onAudioSendError?.(error);
+      ctx.log("error", `media sender failed: ${error.message}`);
+    },
+    onAudioReceiveError: (error) => {
+      ctx.onAudioReceiveError?.(error);
+      ctx.log("error", `media receiver failed: ${error.message}`);
+    },
   });
-  await ctx.mediaPipeline.start();
-  ctx.onMediaPipelineReady?.(ctx.mediaPipeline);
-  traceMarker("media_pipeline_started", { controllerId: ctrl.id, audioSource: src, senderSsrc: ctx.senderSsrc });
+  const pipeline = ctx.mediaPipeline;
+  ctx.onMediaPipelineCreated?.(pipeline);
+  try {
+    await pipeline.start();
+    if (ctx.isMediaCurrent && !ctx.isMediaCurrent()) return;
+    traceMarker("media_pipeline_started", { controllerId: ctrl.id, audioSource: src, senderSsrc: ctx.senderSsrc });
+  } catch (error) {
+    pipeline.stop();
+    if (ctx.mediaPipeline === pipeline) ctx.mediaPipeline = null;
+    ctx.onMediaPipelineFailed?.(pipeline, error);
+    throw error;
+  }
 }
 
 export function disposeControllers(ctx: RelaySetupCtx): void {

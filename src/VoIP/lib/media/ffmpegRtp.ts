@@ -35,6 +35,7 @@ export interface FfmpegOpusReceiverOptions {
   channels?: number;
   ffmpegPath?: string;
   onSamples?: (chunk: Float32Array) => void;
+  onError?: (error: Error) => void;
 }
 
 /**
@@ -46,22 +47,33 @@ export interface FfmpegOpusReceiverOptions {
  */
 const reserveUdpPort = async () => {
   const socket = dgram.createSocket("udp4");
-  const port = await new Promise<number>((resolve, reject) => {
-    socket.once("error", reject);
-    socket.once("listening", () => {
-      const address = socket.address();
-      if (typeof address === "string") { reject(new Error("unexpected")); return; }
-      resolve(address.port);
+  try {
+    return await new Promise<number>((resolve, reject) => {
+      socket.once("error", reject);
+      socket.once("listening", () => {
+        const address = socket.address();
+        if (typeof address === "string") { reject(new Error("unexpected")); return; }
+        resolve(address.port);
+      });
+      socket.bind(0, "127.0.0.1");
     });
-    socket.bind(0, "127.0.0.1");
-  });
-  socket.close();
-  return port;
+  } finally {
+    try { socket.close(); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ERR_SOCKET_DGRAM_NOT_RUNNING") throw error;
+    }
+  }
 };
 
 const killChild = (child: ChildProcess | null) => {
-  if (!child) return;
-  try { child.kill("SIGTERM"); } catch {}
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  try {
+    child.kill("SIGTERM");
+    const timer = setTimeout(() => { child.kill("SIGKILL"); }, 1000);
+    timer.unref();
+    child.once("close", () => clearTimeout(timer));
+  } catch (error) {
+    console.error("Failed to stop VoIP receiver", error);
+  }
 };
 
 /**
@@ -75,33 +87,60 @@ const killChild = (child: ChildProcess | null) => {
  */
 export class FfmpegOpusRtpReceiver {
   #ffmpegPath: string;
+  #spawn: typeof spawn;
   #payloadType: number;
   #sampleRate: number;
   #channels: number;
   #onSamples?: (chunk: Float32Array) => void;
+  #onError?: (error: Error) => void;
+  #generation = 0;
+  #startupAbort: AbortController | null = null;
   #child: ChildProcess | null = null;
   #injectSocket: dgram.Socket | null = null;
   #started = false;
+  #startPromise: Promise<void> | null = null;
   #pcmPending = Buffer.alloc(0);
   #tempDir: string | null = null;
   #sdpPath: string | null = null;
   public rtpPort = 0;
   public rtcpPort = 0;
 
-  constructor(options: FfmpegOpusReceiverOptions = {}) {
+  constructor(options: FfmpegOpusReceiverOptions = {}, spawnProcess: typeof spawn = spawn) {
+    this.#spawn = spawnProcess;
     this.#ffmpegPath = options.ffmpegPath || "ffmpeg";
     this.#payloadType = options.payloadType ?? 120;
     this.#sampleRate = options.sampleRate ?? 48000;
     this.#channels = options.channels ?? 1;
     this.#onSamples = options.onSamples;
+    this.#onError = options.onError;
   }
 
-  async start(): Promise<void> {
-    if (this.#started) return;
+  start(): Promise<void> {
+    if (this.#startPromise) return this.#startPromise;
+    if (this.#started) return Promise.resolve();
+    const started = this.#startInternal();
+    this.#startPromise = started;
+    void started.then(
+      () => { if (this.#startPromise === started) this.#startPromise = null; },
+      () => { if (this.#startPromise === started) this.#startPromise = null; },
+    );
+    return started;
+  }
+
+  async #startInternal(): Promise<void> {
     this.#started = true;
-    this.rtpPort = await reserveUdpPort();
-    this.rtcpPort = await reserveUdpPort();
+    const generation = ++this.#generation;
+    const startup = new AbortController();
+    this.#startupAbort = startup;
+    try {
+    const rtpPort = await reserveUdpPort();
+    if (generation !== this.#generation) throw new Error("VoIP receiver stopped during startup");
+    const rtcpPort = await reserveUdpPort();
+    if (generation !== this.#generation) throw new Error("VoIP receiver stopped during startup");
+    this.rtpPort = rtpPort;
+    this.rtcpPort = rtcpPort;
     this.#injectSocket = dgram.createSocket("udp4");
+    this.#injectSocket.on("error", (error) => { if (generation === this.#generation) this.#reportError(error); });
     this.#tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "node-load-rtp-"));
     this.#sdpPath = path.join(this.#tempDir, "audio.sdp");
     const sdp = [
@@ -118,7 +157,7 @@ export class FfmpegOpusRtpReceiver {
     ].join("\n");
     fs.writeFileSync(this.#sdpPath, sdp);
 
-    const child = spawn(
+    const child = this.#spawn(
       this.#ffmpegPath,
       [
         "-hide_banner", "-loglevel", "error",
@@ -135,6 +174,7 @@ export class FfmpegOpusRtpReceiver {
     this.#child = child;
 
     child.stdout?.on("data", (chunk: Buffer) => {
+      if (this.#child !== child) return;
       this.#pcmPending = Buffer.concat([this.#pcmPending, chunk]);
       const frameBytes = Float32Array.BYTES_PER_ELEMENT;
       const usableBytes = this.#pcmPending.length - (this.#pcmPending.length % frameBytes);
@@ -148,7 +188,48 @@ export class FfmpegOpusRtpReceiver {
       this.#onSamples?.(samples);
     });
     child.stderr?.on("data", () => {});
-    child.once("exit", () => { this.#child = null; });
+    child.stdout?.on("error", (error) => { if (this.#child === child) this.#reportError(error); });
+    child.stderr?.on("error", (error) => { if (this.#child === child) this.#reportError(error); });
+    const started = new Promise<void>((resolve, reject) => {
+      const cleanup = () => {
+        child.off("spawn", spawned);
+        child.off("error", failed);
+        child.off("close", closed);
+        startup.signal.removeEventListener("abort", cancelled);
+      };
+      const spawned = () => { cleanup(); resolve(); };
+      const failed = (error: Error) => { cleanup(); reject(error); };
+      const closed = () => { cleanup(); reject(new Error("VoIP receiver closed during startup")); };
+      const cancelled = () => { cleanup(); reject(new Error("VoIP receiver stopped during startup")); };
+      child.once("spawn", spawned);
+      child.once("error", failed);
+      child.once("close", closed);
+      startup.signal.addEventListener("abort", cancelled, { once: true });
+      if (startup.signal.aborted) cancelled();
+    });
+    child.once("error", (error) => {
+      if (this.#child === child) this.#reportError(error);
+    });
+    child.once("close", (code, signal) => {
+      if (this.#child === child) {
+        this.#child = null;
+        this.#reportError(new Error(`VoIP receiver exited (${code ?? signal})`));
+      }
+    });
+    await started;
+    if (generation !== this.#generation) throw new Error("VoIP receiver stopped during startup");
+    } catch (error) {
+      if (generation === this.#generation) this.stop();
+      throw error;
+    } finally {
+      if (this.#startupAbort === startup) this.#startupAbort = null;
+    }
+  }
+
+  #reportError(error: Error): void {
+    if (this.#onError) {
+      try { this.#onError(error); } catch (callbackError) { console.error("VoIP receiver error callback failed", callbackError); }
+    } else console.error("VoIP receiver failed", error);
   }
 
   async feedRtp(packet: Uint8Array): Promise<void> {
@@ -172,16 +253,30 @@ export class FfmpegOpusRtpReceiver {
   }
 
   stop(): void {
-    killChild(this.#child);
+    this.#generation++;
+    this.#startPromise = null;
+    this.#startupAbort?.abort();
+    this.#startupAbort = null;
+    const child = this.#child;
     this.#child = null;
-    this.#injectSocket?.close();
+    killChild(child);
+    const socket = this.#injectSocket;
     this.#injectSocket = null;
+    let cleanupError: unknown;
+    if (socket) {
+      try { socket.close(); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ERR_SOCKET_DGRAM_NOT_RUNNING") cleanupError = error;
+      }
+    }
     this.#pcmPending = Buffer.alloc(0);
     if (this.#tempDir) {
-      fs.rmSync(this.#tempDir, { recursive: true, force: true });
-      this.#tempDir = null;
+      try {
+        fs.rmSync(this.#tempDir, { recursive: true, force: true });
+        this.#tempDir = null;
+      } catch (error) { cleanupError ??= error; }
     }
     this.#sdpPath = null;
     this.#started = false;
+    if (cleanupError) throw cleanupError;
   }
 }

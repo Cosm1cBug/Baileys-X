@@ -44,6 +44,8 @@ export interface MediaPipelineOptions {
   ffmpegPath?: string;
   send: (packet: Uint8Array, ip: string, port: number) => unknown;
   onAudioPlaybackData?: (samples: Float32Array) => void;
+  onAudioSendError?: (error: Error) => void;
+  onAudioReceiveError?: (error: Error) => void;
   initialSequenceNumber?: number;
   initialTimestamp?: number;
   trace?: boolean;
@@ -60,6 +62,13 @@ export interface MediaPipelineStats {
   octetsReceived: number;
   stunDatagrams: number;
   unclassifiedDatagrams: number;
+  audioSendError: string | null;
+  audioReceiveError: string | null;
+  /** Frames dropped by queue overflow; backpressure avoids overflow drops. */
+  audioFramesDropped: number;
+  audioQueueDepthFrames: number;
+  audioQueueHighWaterFrames: number;
+  audioQueueBackpressureEvents: number;
 }
 
 const cloneStats = (stats: MediaPipelineStats): MediaPipelineStats => ({
@@ -71,6 +80,12 @@ const cloneStats = (stats: MediaPipelineStats): MediaPipelineStats => ({
   octetsReceived: stats.octetsReceived,
   stunDatagrams: stats.stunDatagrams,
   unclassifiedDatagrams: stats.unclassifiedDatagrams,
+  audioSendError: stats.audioSendError,
+  audioReceiveError: stats.audioReceiveError,
+  audioFramesDropped: stats.audioFramesDropped,
+  audioQueueDepthFrames: stats.audioQueueDepthFrames,
+  audioQueueHighWaterFrames: stats.audioQueueHighWaterFrames,
+  audioQueueBackpressureEvents: stats.audioQueueBackpressureEvents,
 });
 
 export class MediaPipeline {
@@ -81,9 +96,11 @@ export class MediaPipeline {
   readonly rtpRecvEngine: RtpRecvEngine;
   #started = false;
   #stopped = false;
+  #startPromise: Promise<void> | null = null;
   #stats: MediaPipelineStats = {
     rtpSent: 0, rtpReceived: 0, rtcpSent: 0, rtcpReceived: 0,
-    octetsSent: 0, octetsReceived: 0, stunDatagrams: 0, unclassifiedDatagrams: 0,
+    octetsSent: 0, octetsReceived: 0, stunDatagrams: 0, unclassifiedDatagrams: 0, audioSendError: null, audioReceiveError: null,
+    audioFramesDropped: 0, audioQueueDepthFrames: 0, audioQueueHighWaterFrames: 0, audioQueueBackpressureEvents: 0,
   };
   #traceEnabled: boolean;
   #warpRtpSendCount = 0;
@@ -96,8 +113,11 @@ export class MediaPipeline {
   #fixedTimestampStep = MLOW_WASM_RTP_TIMESTAMP_STEP_48K;
   #nextSendAt = 0;
   #paceTimer: ReturnType<typeof setTimeout> | null = null;
+  #replayTimer: ReturnType<typeof setTimeout> | null = null;
   static readonly PACE_PREBUFFER_FRAMES = 1;
-  static readonly PACE_MAX_QUEUE_FRAMES = 10000;
+  static readonly PACE_MAX_QUEUE_FRAMES = 50;
+  static readonly PACE_MAX_FRAME_BYTES = 64 * 1024;
+  #spaceWaiter: { resolve: () => void; reject: (error: Error) => void } | null = null;
   #pacerStarted = false;
   #sendEveryNFrames: number;
   #skippedFrameCount = 0;
@@ -129,6 +149,7 @@ export class MediaPipeline {
       payloadType: options.payloadType,
       sampleRate: options.sampleRate,
       channels: options.channels,
+      onError: (error) => this.#reportReceiveError(error),
       onSamples: (samples) => {
         if (this.#traceEnabled) {
           traceAudioPcm("rx", samples, {
@@ -149,74 +170,131 @@ export class MediaPipeline {
       ssrc: options.senderSsrc,
       audioFilter: options.audioFilter,
       onPacket: (packet) => this.#handleOutgoing(packet),
+      onError: (error) => this.#reportAudioError(error),
     });
   }
 
-  async start(): Promise<void> {
-    if (this.#started) return;
-    if (this.#stopped) throw new Error("MediaPipeline already stopped");
-    this.#started = true;
-    await this.receiver.start();
-
-    const replayPath = process.env.CALL_REPLAY_OPUS_PATH;
-    if (replayPath) {
-      this.#startReplay(replayPath);
-      return;
-    }
-
-    await this.sender.start();
+  start(): Promise<void> {
+    if (this.#startPromise) return this.#startPromise;
+    if (this.#stopped) return Promise.reject(new Error("MediaPipeline already stopped"));
+    if (this.#started) return Promise.resolve();
+    const started = this.#startInternal();
+    this.#startPromise = started;
+    void started.then(
+      () => { if (this.#startPromise === started) this.#startPromise = null; },
+      () => { if (this.#startPromise === started) this.#startPromise = null; },
+    );
+    return started;
   }
 
-  #startReplay(path: string): void {
-    const lines: string[] = nodeFs.readFileSync(path, "utf8").split("\n").filter((l: string) => l.trim());
+  async #startInternal(): Promise<void> {
+    this.#started = true;
+    try {
+      await this.receiver.start();
+      if (this.#stopped) {
+        // The receiver may have completed its asynchronous startup after stop().
+        this.receiver.stop();
+        throw new Error("MediaPipeline stopped during startup");
+      }
+
+      const replayPath = process.env.CALL_REPLAY_OPUS_PATH;
+      if (replayPath) {
+        await this.#startReplay(replayPath);
+        return;
+      }
+
+      await this.sender.start();
+      if (this.#stopped) throw new Error("MediaPipeline stopped during startup");
+    } catch (error) {
+      this.stop();
+      throw error;
+    }
+  }
+
+  async #startReplay(path: string): Promise<void> {
+    // This diagnostic replay format is loaded in memory; reject oversized input
+    // rather than trusting stat() or reading an unbounded stream into memory.
+    const maxBytes = 8 * 1024 * 1024;
+    const fd = nodeFs.openSync(path, "r");
+    const chunks: Buffer[] = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, maxBytes + 1 - total));
+        const read = nodeFs.readSync(fd, chunk, 0, chunk.length, null);
+        if (!read) break;
+        total += read;
+        if (total > maxBytes) throw new Error("VoIP replay file exceeds 8 MiB limit");
+        chunks.push(chunk.subarray(0, read));
+      }
+    } finally {
+      nodeFs.closeSync(fd);
+    }
+    const text = Buffer.concat(chunks, total).toString("utf8");
     const frames: Uint8Array[] = [];
-    for (const l of lines) {
-      try {
-        const d = JSON.parse(l);
-        if (typeof d.hex === "string" && d.hex.length >= 2) {
-          frames.push(Uint8Array.from(Buffer.from(d.hex, "hex")));
-        }
-      } catch {}
+    let offset = 0;
+    let lineNumber = 0;
+    while (offset < text.length) {
+      const newline = text.indexOf("\n", offset);
+      const end = newline < 0 ? text.length : newline;
+      const line = text.slice(offset, end);
+      offset = end + 1;
+      lineNumber++;
+      if (!line.trim()) continue;
+      if (frames.length >= 10000) throw new Error("VoIP replay file exceeds 10000 frame limit");
+      let hex: unknown;
+      try { hex = JSON.parse(line).hex; } catch {
+        throw new Error(`Invalid VoIP replay JSON at line ${lineNumber}`);
+      }
+      if (typeof hex !== "string" || hex.length > MediaPipeline.PACE_MAX_FRAME_BYTES * 2 || !/^(?:[0-9a-fA-F]{2})+$/.test(hex)) {
+        throw new Error(`Invalid VoIP replay frame at line ${lineNumber}`);
+      }
+      frames.push(Uint8Array.from(Buffer.from(hex, "hex")));
     }
-    if (frames.length === 0) {
-      console.error(`[replay] no frames loaded from ${path}`);
-      return;
-    }
+    if (frames.length === 0) throw new Error("VoIP replay file contains no frames");
     console.error(`[replay] loaded ${frames.length} Opus frames from ${path}; feeding at ${this.#paceIntervalMs}ms`);
     let i = 0;
     const loop = Boolean(Number(process.env.CALL_REPLAY_LOOP ?? "1"));
-    const feed = (): void => {
+    const feed = async (): Promise<void> => {
       if (this.#stopped || !this.#started) return;
       if (i >= frames.length) {
         if (!loop) return;
         i = 0;
       }
-      const f = frames[i++]!;
-      if (this.#opusQueue.length >= MediaPipeline.PACE_MAX_QUEUE_FRAMES) {
-        this.#opusQueue.shift();
-      }
-      this.#opusQueue.push(f);
-      this.#maybeStartPacer();
-      setTimeout(feed, this.#paceIntervalMs);
+      await this.#enqueueAudioFrame(frames[i++]!);
+      if (this.#stopped) return;
+      this.#replayTimer = setTimeout(() => {
+        this.#replayTimer = null;
+        void feed().catch((error: unknown) => {
+          if (!this.#stopped) this.#reportAudioError(error);
+        });
+      }, this.#paceIntervalMs);
     };
-    feed();
+    await feed();
   }
 
   stop(): void {
     if (this.#stopped) return;
     this.#stopped = true;
     this.#started = false;
+    if (this.#replayTimer !== null) {
+      clearTimeout(this.#replayTimer);
+      this.#replayTimer = null;
+    }
     if (this.#paceTimer !== null) {
       clearTimeout(this.#paceTimer);
       this.#paceTimer = null;
     }
     this.#opusQueue.length = 0;
-    try { this.sender.stop(); } catch {}
-    try { this.receiver.stop(); } catch {}
+    const waiter = this.#spaceWaiter;
+    this.#spaceWaiter = null;
+    waiter?.reject(new Error("MediaPipeline stopped while waiting for audio queue space"));
+    try { this.sender.stop(); } catch (error) { this.#reportAudioError(error); }
+    try { this.receiver.stop(); } catch (error) { this.#reportReceiveError(error); }
   }
 
   getStats(): MediaPipelineStats {
-    return cloneStats(this.#stats);
+    return { ...cloneStats(this.#stats), audioQueueDepthFrames: this.#opusQueue.length };
   }
 
   setDownlink(downlink: SrtpContext, expectedPeerSsrcs?: number[]): void {
@@ -263,30 +341,53 @@ export class MediaPipeline {
     void this.receiver.feedRtcp(result.packet).catch(() => {});
   }
 
-  #handleOutgoing(packet: FfmpegRtpPacket): void {
-    if (!this.#started) return;
-    if (packet.kind === "rtp") {
-      this.#enqueueOutgoingRtp(packet.packet);
-      return;
-    }
-    if (packet.kind === "rtcp") {
-      this.#sendRtcp(packet.packet);
+  #reportReceiveError(error: unknown): void {
+    const failure = error instanceof Error ? error : new Error(String(error));
+    this.#stats.audioReceiveError = failure.message;
+    try { this.options.onAudioReceiveError?.(failure); } catch (callbackError) {
+      console.error("VoIP audio receiver error callback failed", callbackError);
     }
   }
 
-  #enqueueOutgoingRtp(rawRtpPacket: Uint8Array): void {
-    const headerLength = 12;
-    if (rawRtpPacket.length < headerLength) return;
-    const payloadOffset = computePayloadOffset(rawRtpPacket);
-    if (payloadOffset === null) return;
-    const opusBytes = rawRtpPacket.slice(payloadOffset);
-    traceMediaPacket("ffmpeg_rtp", rawRtpPacket, { payloadOffset, payloadLength: opusBytes.length, opusToc: opusBytes[0] ?? null });
-    traceMediaPacket("opus_payload", opusBytes, { source: "ffmpeg", opusToc: opusBytes[0] ?? null });
-    if (this.#opusQueue.length >= MediaPipeline.PACE_MAX_QUEUE_FRAMES) {
-      this.#opusQueue.shift();
+  #reportAudioError(error: unknown): void {
+    const failure = error instanceof Error ? error : new Error(String(error));
+    this.#stats.audioSendError = failure.message;
+    try { this.options.onAudioSendError?.(failure); } catch (callbackError) {
+      console.error("VoIP audio error callback failed", callbackError);
     }
-    this.#opusQueue.push(opusBytes);
+  }
+
+  async #enqueueAudioFrame(frame: Uint8Array): Promise<void> {
+    if (frame.length === 0 || frame.length > MediaPipeline.PACE_MAX_FRAME_BYTES) {
+      throw new Error("Outgoing audio frame exceeds size limits");
+    }
+    if (this.#stopped || !this.#started) throw new Error("MediaPipeline is not running");
+    while (this.#opusQueue.length >= MediaPipeline.PACE_MAX_QUEUE_FRAMES) {
+      if (this.#spaceWaiter) throw new Error("Concurrent audio queue producers are not supported");
+      this.#stats.audioQueueBackpressureEvents += 1;
+      await new Promise<void>((resolve, reject) => { this.#spaceWaiter = { resolve, reject }; });
+      if (this.#stopped || !this.#started) throw new Error("MediaPipeline is not running");
+    }
+    this.#opusQueue.push(frame);
+    this.#stats.audioQueueHighWaterFrames = Math.max(this.#stats.audioQueueHighWaterFrames, this.#opusQueue.length);
     this.#maybeStartPacer();
+  }
+
+  async #handleOutgoing(packet: FfmpegRtpPacket): Promise<void> {
+    if (!this.#started) throw new Error("MediaPipeline is not running");
+    if (packet.kind === "rtp") {
+      const raw = packet.packet;
+      if (raw.length < 12) throw new Error("Invalid outgoing audio RTP packet");
+      const payloadOffset = computePayloadOffset(raw);
+      if (payloadOffset === null) throw new Error("Invalid outgoing audio RTP header");
+      if (raw.length - payloadOffset > MediaPipeline.PACE_MAX_FRAME_BYTES) throw new Error("Outgoing audio frame exceeds size limits");
+      const opusBytes = raw.slice(payloadOffset);
+      traceMediaPacket("ffmpeg_rtp", raw, { payloadOffset, payloadLength: opusBytes.length, opusToc: opusBytes[0] ?? null });
+      traceMediaPacket("opus_payload", opusBytes, { source: "ffmpeg", opusToc: opusBytes[0] ?? null });
+      await this.#enqueueAudioFrame(opusBytes);
+    } else if (packet.kind === "rtcp") {
+      this.#sendRtcp(packet.packet);
+    }
   }
 
   #maybeStartPacer(): void {
@@ -300,6 +401,11 @@ export class MediaPipeline {
   #drainPaced(): void {
     if (this.#stopped || !this.#started) return;
     const frame = this.#opusQueue.shift();
+    if (frame !== undefined && this.#spaceWaiter) {
+      const waiter = this.#spaceWaiter;
+      this.#spaceWaiter = null;
+      waiter.resolve();
+    }
     if (this.#traceEnabled) {
       traceMediaPacket("pacer_tick", new Uint8Array(0), {
         queueDepthAfterPop: this.#opusQueue.length,
@@ -328,7 +434,12 @@ export class MediaPipeline {
 
   #sendToTargets(packet: Uint8Array): void {
     for (const target of this.options.targets) {
-      try { this.options.send(packet, target.ip, target.port); } catch {}
+      try {
+        const result = this.options.send(packet, target.ip, target.port);
+        void Promise.resolve(result).catch((error: unknown) => this.#reportAudioError(error));
+      } catch (error) {
+        this.#reportAudioError(error);
+      }
     }
   }
 
