@@ -195,12 +195,46 @@ describeSQLite('SQLite retry budgets', () => {
 		expect(store.consumeOnce(key, 3, 0, 'attempt')).toEqual({ status: 'accepted', count: 1 })
 	})
 
-	it('preserves the budget when an attempt record is removed', () => {
+	it('fails closed when a recorded token disappears while budget remains', async () => {
 		const store = makeSQLiteRetryBudgetStore(first)
 		const key = retryBudgetKey(identity)
-		expect(store.consumeOnce(key, 1, 0, 'attempt')).toEqual({ status: 'accepted', count: 1 })
+		expect(store.consumeOnce(key, 3, 0, 'attempt')).toEqual({ status: 'accepted', count: 1 })
 		first.prepare('DELETE FROM retry_budget_attempt WHERE budget_key = ? AND token = ?').run(key, 'attempt')
-		expect(store.consumeOnce(key, 1, 0, 'attempt')).toEqual({ status: 'exhausted', count: 1 })
+		const restarted = new RetryBudget(cache(), 3, undefined, makeSQLiteRetryBudgetStore(second))
+		await expect(restarted.peek(identity)).rejects.toThrow('attempt integrity mismatch')
+		await expect(restarted.consume(identity)).rejects.toThrow('attempt integrity mismatch')
+		await expect(restarted.consumeOnce(identity, 'attempt')).rejects.toThrow('attempt integrity mismatch')
+		expect(store.get(key)).toBe(1)
+	})
+
+	it('fails closed for older attempt records without an integrity seal', () => {
+		const store = makeSQLiteRetryBudgetStore(first)
+		const key = retryBudgetKey(identity)
+		expect(store.consumeOnce(key, 3, 0, 'attempt')).toEqual({ status: 'accepted', count: 1 })
+		first.prepare('DELETE FROM retry_budget_attempt_integrity WHERE budget_key = ?').run(key)
+		expect(() => store.consumeOnce(key, 3, 0, 'attempt')).toThrow('attempt integrity mismatch')
+	})
+
+	it('rolls back an interrupted transaction across a process restart', async () => {
+		const store = makeSQLiteRetryBudgetStore(first)
+		const worker = join(process.cwd(), 'test/fixtures/sqlite-retry-crash-worker.mjs')
+		await promisify(execFile)(process.execPath, [worker, join(dir, 'retry.db')])
+		expect(store.get('crash-key')).toBeUndefined()
+		const restarted = makeSQLiteRetryBudgetStore(second)
+		expect(restarted.consumeOnce('crash-key', 3, 0, 'crash-token')).toEqual({ status: 'accepted', count: 1 })
+		expect(restarted.consumeOnce('crash-key', 3, 0, 'crash-token')).toEqual({ status: 'duplicate', count: 1 })
+	}, 30000)
+
+	it('rolls back a token and budget if integrity write fails', () => {
+		const store = makeSQLiteRetryBudgetStore(first)
+		const key = retryBudgetKey(identity)
+		first.exec(
+			"CREATE TRIGGER reject_integrity BEFORE UPDATE ON retry_budget_attempt_integrity BEGIN SELECT RAISE(ABORT, 'failure'); END"
+		)
+		expect(() => store.consumeOnce(key, 3, 0, 'attempt')).toThrow()
+		expect(store.get(key)).toBeUndefined()
+		first.exec('DROP TRIGGER reject_integrity')
+		expect(store.consumeOnce(key, 3, 0, 'attempt')).toEqual({ status: 'accepted', count: 1 })
 	})
 
 	it('retains a migrated legacy count across a failed attempt and a new connection', async () => {
