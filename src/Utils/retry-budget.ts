@@ -19,6 +19,26 @@ export type RetryBudgetAtomicStore = {
 	legacyDeadline?(windowMs: number): number | Promise<number>
 }
 
+/**
+ * Optional building block for atomically recording an attempt token with a budget
+ * increment. Callers must establish that the token uniquely identifies a retry
+ * attempt for this key; this interface does not define protocol semantics.
+ * Only accepted attempts are recorded, before any network operation. A failure
+ * after commit will not permit the same token to consume or send again. Older
+ * counters have no token history, and ordinary apply/consume bypass this method.
+ * SQLite stores tokens verbatim; do not include secrets or sensitive payloads.
+ */
+export type RetryBudgetReplayStore = RetryBudgetAtomicStore & {
+	consumeOnce(
+		key: string,
+		limit: number,
+		initial: number,
+		token: string
+	):
+		| { status: 'accepted' | 'duplicate' | 'exhausted'; count: number }
+		| Promise<{ status: 'accepted' | 'duplicate' | 'exhausted'; count: number }>
+}
+
 /** Unambiguous, versioned encoding; null participant is distinct from every string. */
 export function retryBudgetKey(identity: RetryBudgetIdentity): string {
 	const { chat, messageId, participant, direction } = identity

@@ -99,6 +99,79 @@ describeSQLite('SQLite retry budgets', () => {
 		})
 	})
 
+	it('atomically records an attempt once across connections and cache replacement', async () => {
+		const a = makeSQLiteRetryBudgetStore(first)
+		const b = makeSQLiteRetryBudgetStore(second)
+		const key = retryBudgetKey(identity)
+		const results = await Promise.all([
+			Promise.resolve().then(() => a.consumeOnce(key, 2, 0, 'attempt-1')),
+			Promise.resolve().then(() => b.consumeOnce(key, 2, 0, 'attempt-1'))
+		])
+		expect(results.map(result => result.status).sort()).toEqual(['accepted', 'duplicate'])
+		expect(b.consumeOnce(key, 2, 0, 'attempt-2')).toEqual({ status: 'accepted', count: 2 })
+		expect(makeSQLiteRetryBudgetStore(second).consumeOnce(key, 2, 0, 'attempt-1')).toEqual({
+			status: 'duplicate',
+			count: 2
+		})
+		expect(b.consumeOnce(key, 2, 0, 'attempt-3')).toEqual({ status: 'exhausted', count: 2 })
+		expect(b.consumeOnce(retryBudgetKey({ ...identity, chat: 'another@g.us' }), 2, 0, 'attempt-1')).toEqual({
+			status: 'accepted',
+			count: 1
+		})
+	})
+
+	it('admits only one identical attempt across separate worker processes', async () => {
+		makeSQLiteRetryBudgetStore(first)
+		const worker = join(process.cwd(), 'test/fixtures/sqlite-replay-worker.mjs')
+		const execute = promisify(execFile)
+		const results = await Promise.all(
+			Array.from({ length: 4 }, () => execute(process.execPath, ['--import', 'tsx', worker, join(dir, 'retry.db')]))
+		)
+		expect(results.map(result => result.stdout.trim()).sort()).toEqual([
+			'accepted',
+			'duplicate',
+			'duplicate',
+			'duplicate'
+		])
+		expect(makeSQLiteRetryBudgetStore(second).get('shared-budget')).toBe(1)
+	}, 30000)
+
+	it('rolls back both the attempt and counter when the counter update fails', async () => {
+		const store = makeSQLiteRetryBudgetStore(first)
+		const key = retryBudgetKey(identity)
+		await store.apply(key, 3, 0, false)
+		first.exec("CREATE TRIGGER reject_update BEFORE UPDATE ON retry_budget BEGIN SELECT RAISE(ABORT, 'failure'); END")
+		expect(() => store.consumeOnce(key, 3, 0, 'attempt')).toThrow()
+		first.exec('DROP TRIGGER reject_update')
+		expect(store.get(key)).toBe(0)
+		expect(store.consumeOnce(key, 3, 0, 'attempt')).toEqual({ status: 'accepted', count: 1 })
+	})
+
+	it('keeps an existing counter when adding replay records, without inventing earlier token history', async () => {
+		const store = makeSQLiteRetryBudgetStore(first)
+		const key = retryBudgetKey(identity)
+		await store.apply(key, 3, 2, false)
+		expect(store.consumeOnce(key, 3, 0, 'unknown-old-attempt')).toEqual({ status: 'accepted', count: 3 })
+		expect(store.consumeOnce(key, 3, 0, 'unknown-old-attempt')).toEqual({ status: 'duplicate', count: 3 })
+	})
+
+	it('fails closed if a counter is removed while attempt tokens remain', () => {
+		const store = makeSQLiteRetryBudgetStore(first)
+		const key = retryBudgetKey(identity)
+		expect(store.consumeOnce(key, 3, 0, 'first')).toEqual({ status: 'accepted', count: 1 })
+		first.prepare('DELETE FROM retry_budget WHERE budget_key = ?').run(key)
+		expect(() => store.consumeOnce(key, 3, 0, 'first')).toThrow('no budget counter')
+		expect(() => store.consumeOnce(key, 3, 0, 'second')).toThrow('no budget counter')
+		expect(store.get(key)).toBeUndefined()
+	})
+
+	it('validates attempt tokens before changing the budget', () => {
+		const store = makeSQLiteRetryBudgetStore(first)
+		const key = retryBudgetKey(identity)
+		for (const token of ['', 'x'.repeat(257)]) expect(() => store.consumeOnce(key, 2, 0, token)).toThrow()
+		expect(store.get(key)).toBeUndefined()
+	})
+
 	it('stores one migration deadline across independent connections', () => {
 		const a = makeSQLiteRetryBudgetStore(first)
 		const b = makeSQLiteRetryBudgetStore(second)

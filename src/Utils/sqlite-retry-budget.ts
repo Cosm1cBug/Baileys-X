@@ -1,4 +1,4 @@
-import type { RetryBudgetAtomicStore } from './retry-budget'
+import type { RetryBudgetReplayStore } from './retry-budget'
 
 /** Minimal synchronous SQLite API compatible with better-sqlite3 and node:sqlite. */
 export type RetryBudgetSQLiteDatabase = {
@@ -14,7 +14,7 @@ export type RetryBudgetSQLiteDatabase = {
  * Do not close the connection while sockets use it. Counters are intentionally not expired.
  * Configure WAL and a busy timeout on the connection before constructing this adapter.
  */
-export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): RetryBudgetAtomicStore {
+export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): RetryBudgetReplayStore {
 	db.exec(`CREATE TABLE IF NOT EXISTS retry_budget (
 		budget_key TEXT PRIMARY KEY,
 		attempts INTEGER NOT NULL CHECK (typeof(attempts) = 'integer' AND attempts >= 0)
@@ -22,12 +22,20 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): Retry
 	CREATE TABLE IF NOT EXISTS retry_budget_meta (
 		name TEXT PRIMARY KEY,
 		value INTEGER NOT NULL CHECK (typeof(value) = 'integer' AND value >= 0)
+	);
+	CREATE TABLE IF NOT EXISTS retry_budget_attempt (
+		budget_key TEXT NOT NULL,
+		token TEXT NOT NULL,
+		PRIMARY KEY (budget_key, token)
 	)`)
 	const select = db.prepare('SELECT attempts FROM retry_budget WHERE budget_key = ?')
 	const insert = db.prepare('INSERT INTO retry_budget (budget_key, attempts) VALUES (?, ?)')
 	const update = db.prepare('UPDATE retry_budget SET attempts = ? WHERE budget_key = ?')
 	const initDeadline = db.prepare('INSERT OR IGNORE INTO retry_budget_meta (name, value) VALUES (?, ?)')
 	const readDeadline = db.prepare('SELECT value FROM retry_budget_meta WHERE name = ?')
+	const selectAttempt = db.prepare('SELECT 1 AS present FROM retry_budget_attempt WHERE budget_key = ? AND token = ?')
+	const selectAnyAttempt = db.prepare('SELECT 1 AS present FROM retry_budget_attempt WHERE budget_key = ? LIMIT 1')
+	const insertAttempt = db.prepare('INSERT INTO retry_budget_attempt (budget_key, token) VALUES (?, ?)')
 
 	const read = (key: string): number | undefined => {
 		const row = select.get(key) as { attempts?: unknown } | undefined
@@ -53,6 +61,52 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): Retry
 			}
 
 			return row.value
+		},
+		consumeOnce(key, limit, initial, token) {
+			if (
+				typeof key !== 'string' ||
+				!key ||
+				typeof token !== 'string' ||
+				!token ||
+				Buffer.byteLength(token, 'utf8') > 256 ||
+				!Number.isSafeInteger(limit) ||
+				limit < 0 ||
+				!Number.isSafeInteger(initial) ||
+				initial < 0
+			)
+				throw new Error('Invalid retry attempt')
+			db.exec('BEGIN IMMEDIATE')
+			try {
+				let count = read(key)
+				if (selectAttempt.get(key, token)) {
+					if (count === undefined) throw new Error('Retry attempt has no budget counter')
+					db.exec('COMMIT')
+					return { status: 'duplicate', count }
+				}
+
+				if (count === undefined) {
+					if (selectAnyAttempt.get(key)) throw new Error('Retry attempts have no budget counter')
+					count = initial
+					insert.run(key, count)
+				}
+
+				if (count >= limit) {
+					db.exec('COMMIT')
+					return { status: 'exhausted', count }
+				}
+
+				count++
+				insertAttempt.run(key, token)
+				update.run(count, key)
+				db.exec('COMMIT')
+				return { status: 'accepted', count }
+			} catch (error) {
+				try {
+					db.exec('ROLLBACK')
+				} catch {}
+
+				throw error
+			}
 		},
 		apply(key, limit, initial, consume) {
 			db.exec('BEGIN IMMEDIATE')
