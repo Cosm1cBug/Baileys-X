@@ -29,6 +29,17 @@ gates below are met and the end-to-end regression suite passes.
   work remains eligible for its one committed claim; ambiguity does not cancel
   it or grant another send permit. This policy does not establish a token format
   and cannot detect a replay that yields a different token.
+- The user additionally chose **one accepted retry per canonical budget identity**:
+  all subsequent requests for that identity are treated as ambiguous, even if a
+  count changes. This intentionally sacrifices later legitimate retries. The
+  experimental `acceptConservative` uses a single versioned marker scoped to the
+  canonical key, rather than claiming that a wire field identifies attempts.
+  SQLite stores a per-key strategy marker in the same transaction and rejects
+  mixing conservative and identified-token writers. This only works when every
+  writer uses this adapter, all aliases already share the same canonical key,
+  and historical state is migrated or fenced; none of these are established for
+  socket use. Existing work records without a strategy marker and nonzero prior
+  counters without work history fail closed and require explicit migration.
 - Define a protocol-supported replay horizon before any token pruning. Retain
   enough durable evidence that cleanup cannot reopen a consumed budget. Enforce
   both per-key and aggregate retry limits and bound token storage and queues.

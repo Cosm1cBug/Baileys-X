@@ -1,4 +1,11 @@
-import type { RetryWork, RetryWorkAcceptance, RetryWorkStore, RetryWorkTransition } from './retry-work-state'
+import {
+	CONSERVATIVE_RETRY_TOKEN,
+	type RetryWork,
+	type RetryWorkAcceptance,
+	type RetryWorkStore,
+	type RetryWorkStrategy,
+	type RetryWorkTransition
+} from './retry-work-state'
 
 /** Matching retained evidence is ambiguous: it may be a duplicate or a new request that reused an identity. */
 export type RetryWorkServiceAcceptance = {
@@ -26,8 +33,9 @@ export type RetryWorkServiceOptions = {
 /**
  * Experimental storage-independent orchestration. It does not derive protocol
  * identity, migrate counters, send messages, fence owners, or authorize recovery.
- * Only use inputs whose canonical identity and attempt token have been established
- * by a trusted protocol layer. It is not integrated into the socket retry path.
+ * All inputs require a trusted canonical identity and fenced migration. The
+ * identified strategy also requires a verified attempt token. The conservative
+ * strategy blocks all later requests for the same key. Not integrated into sockets.
  */
 export class RetryWorkService {
 	constructor(
@@ -75,6 +83,22 @@ export class RetryWorkService {
 		workRef: string
 		initial: number
 	}): Promise<RetryWorkServiceAcceptance> {
+		return this.acceptWithStrategy(input, 'identified')
+	}
+
+	/** Blocks every later request for this canonical identity, even if its count changes. */
+	async acceptConservative(input: {
+		key: string
+		workRef: string
+		initial: number
+	}): Promise<RetryWorkServiceAcceptance> {
+		return this.acceptWithStrategy({ ...input, token: CONSERVATIVE_RETRY_TOKEN }, 'conservative')
+	}
+
+	private async acceptWithStrategy(
+		input: { key: string; token: string; workRef: string; initial: number },
+		strategy: RetryWorkStrategy
+	): Promise<RetryWorkServiceAcceptance> {
 		const result = await this.run('accept', () =>
 			this.store.acceptWork(
 				input.key,
@@ -83,7 +107,8 @@ export class RetryWorkService {
 				input.token,
 				input.workRef,
 				this.options.maxActive,
-				this.options.maxRetained
+				this.options.maxRetained,
+				strategy
 			)
 		)
 		const decision: RetryWorkServiceAcceptance = {

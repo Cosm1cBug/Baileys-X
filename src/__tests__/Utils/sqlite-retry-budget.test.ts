@@ -8,7 +8,7 @@ import type { CacheStore } from '../../Types/Socket'
 import { RetryBudget, retryBudgetKey } from '../../Utils/retry-budget'
 import { makeLegacyRetryBudgetInitializer } from '../../Utils/retry-budget-migration'
 import { RetryWorkService } from '../../Utils/retry-work-service'
-import type { RetryWorkStore } from '../../Utils/retry-work-state'
+import { CONSERVATIVE_RETRY_TOKEN, type RetryWorkStore } from '../../Utils/retry-work-state'
 import {
 	configureSQLiteRetryDatabase,
 	makeSQLiteRetryBudgetStore,
@@ -425,6 +425,90 @@ describe.each([
 		expect(await b.inspectNext()).toBeUndefined()
 		expect(makeSQLiteRetryBudgetStore(second).get(input.key)).toBe(1)
 		await expect(b.claim(input.key, input.token, 'other')).rejects.toThrow()
+	})
+
+	it('blocks all later attempts for one canonical identity and fences token-based writers', async () => {
+		const a = new RetryWorkService(makeSQLiteRetryBudgetStore(first), { limit: 5, maxActive: 5, maxRetained: 100 })
+		const b = new RetryWorkService(makeSQLiteRetryBudgetStore(second), { limit: 5, maxActive: 5, maxRetained: 100 })
+		const input = { key: 'canonical-identity', workRef: 'ref', initial: 0 }
+		const decisions = await Promise.all([a.acceptConservative(input), b.acceptConservative(input)])
+		expect(decisions.map(d => d.status).sort()).toEqual(['accepted', 'ambiguous'])
+		await expect(b.accept({ ...input, token: 'different-count' })).rejects.toThrow('strategy mismatch')
+		expect(await b.acceptConservative(input)).toEqual({ status: 'ambiguous', count: 1 })
+		expect(await b.acceptConservative({ ...input, key: 'another-identity' })).toEqual({ status: 'accepted', count: 1 })
+		expect(await a.accept({ ...input, key: 'identified-first', token: 'wire-token' })).toEqual({
+			status: 'accepted',
+			count: 1
+		})
+		await expect(b.acceptConservative({ ...input, key: 'identified-first' })).rejects.toThrow('strategy mismatch')
+		expect(() =>
+			makeSQLiteRetryBudgetStore(first).acceptWork('other', 5, 0, 'different', 'ref', 5, 100, 'conservative')
+		).toThrow('Invalid retry work acceptance')
+		expect((await a.claim(input.key, CONSERVATIVE_RETRY_TOKEN, 'owner')).sendPermit).toBe(true)
+		await a.finish(input.key, CONSERVATIVE_RETRY_TOKEN, 'owner', 'failed')
+		expect(await b.acceptConservative(input)).toEqual({ status: 'ambiguous', count: 1 })
+		expect(makeSQLiteRetryBudgetStore(second).get(input.key)).toBe(1)
+	})
+
+	it('allows one conservative acceptance across separate worker processes', async () => {
+		makeSQLiteRetryBudgetStore(first)
+		const worker = join(process.cwd(), 'test/fixtures/sqlite-retry-work-worker.mjs')
+		const execute = promisify(execFile)
+		const results = await Promise.all(
+			Array.from({ length: 4 }, () =>
+				execute(process.execPath, ['--import', 'tsx', worker, join(dir, 'retry.db'), 'accept-conservative'], {
+					env: { ...process.env, RETRY_SQLITE_DRIVER: name }
+				})
+			)
+		)
+		expect(results.map(result => result.stdout.trim()).sort()).toEqual([
+			'accepted',
+			'duplicate',
+			'duplicate',
+			'duplicate'
+		])
+		expect(makeSQLiteRetryBudgetStore(second).get('conservative')).toBe(1)
+	}, 30000)
+
+	it('atomically fences competing identity strategies across processes', async () => {
+		makeSQLiteRetryBudgetStore(first)
+		const worker = join(process.cwd(), 'test/fixtures/sqlite-retry-work-worker.mjs')
+		const execute = promisify(execFile)
+		const result = await Promise.allSettled(
+			['accept-conservative', 'accept-identified-race'].map(mode =>
+				execute(process.execPath, ['--import', 'tsx', worker, join(dir, 'retry.db'), mode], {
+					env: { ...process.env, RETRY_SQLITE_DRIVER: name }
+				})
+			)
+		)
+		expect(result.filter(r => r.status === 'fulfilled')).toHaveLength(1)
+		const rejected = result.find(r => r.status === 'rejected') as PromiseRejectedResult
+		expect(String(rejected.reason.stderr)).toContain('Retry work strategy mismatch')
+		expect(makeSQLiteRetryBudgetStore(second).get('conservative')).toBe(1)
+	}, 30000)
+
+	it('does not assume historical charged attempts were absent from the conservative ledger', () => {
+		const store = makeSQLiteRetryBudgetStore(first)
+		expect(store.apply('existing', 5, 1, false)).toEqual({ accepted: true, count: 1 })
+		expect(() => store.acceptWork('existing', 5, 0, CONSERVATIVE_RETRY_TOKEN, 'ref', 5, 100, 'conservative')).toThrow(
+			'history requires explicit migration'
+		)
+		expect(() => store.acceptWork('legacy', 5, 1, CONSERVATIVE_RETRY_TOKEN, 'ref', 5, 100, 'conservative')).toThrow(
+			'history requires explicit migration'
+		)
+		expect(store.get('existing')).toBe(1)
+		expect(store.get('legacy')).toBeUndefined()
+	})
+
+	it('fails closed when work records predate the strategy marker or the marker disappears', () => {
+		const store = makeSQLiteRetryBudgetStore(first)
+		store.acceptWork('key', 3, 0, CONSERVATIVE_RETRY_TOKEN, 'ref', 5, 100, 'conservative')
+		first.prepare('DELETE FROM retry_work_strategy WHERE budget_key = ?').run('key')
+		expect(() => store.acceptWork('key', 3, 0, 'new', 'ref', 5, 100)).toThrow('strategy missing')
+		expect(() => store.transitionWork('key', CONSERVATIVE_RETRY_TOKEN, { type: 'claim', owner: 'owner' })).toThrow(
+			'strategy missing'
+		)
+		expect(store.get('key')).toBe(1)
 	})
 
 	it('reports ambiguous repeats without new work before and after claim, failure, and restart', async () => {

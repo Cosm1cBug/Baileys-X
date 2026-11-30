@@ -85,7 +85,7 @@ describe('retry work service', () => {
 		options.limit = 100
 		options.maxActive = 100
 		await service.accept({ key: 'k', token: 't', workRef: 'r', initial: 0 })
-		expect(acceptWork).toHaveBeenCalledWith('k', 2, 0, 't', 'r', 3, 100)
+		expect(acceptWork).toHaveBeenCalledWith('k', 2, 0, 't', 'r', 3, 100, 'identified')
 		expect(() => new RetryWorkService(store, { limit: -1, maxActive: 1, maxRetained: 100 })).toThrow()
 		expect(() => new RetryWorkService(store, { limit: 1, maxActive: 0, maxRetained: 100 })).toThrow()
 	})

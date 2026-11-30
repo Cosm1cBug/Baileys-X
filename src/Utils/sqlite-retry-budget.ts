@@ -1,5 +1,11 @@
 import type { RetryBudgetReplayStore } from './retry-budget'
-import { type RetryWorkEvent, type RetryWorkState, transitionRetryWork } from './retry-work-state'
+import {
+	CONSERVATIVE_RETRY_TOKEN,
+	type RetryWorkEvent,
+	type RetryWorkState,
+	type RetryWorkStrategy,
+	transitionRetryWork
+} from './retry-work-state'
 
 export type SQLiteRetryWork = { key: string; token: string; workRef: string; state: RetryWorkState }
 export type SQLiteRetryWorkStore = RetryBudgetReplayStore & {
@@ -10,7 +16,8 @@ export type SQLiteRetryWorkStore = RetryBudgetReplayStore & {
 		token: string,
 		workRef: string,
 		maxActive: number,
-		maxRetained: number
+		maxRetained: number,
+		strategy?: RetryWorkStrategy
 	): { status: 'accepted' | 'duplicate' | 'exhausted' | 'full' | 'retention-full'; count: number }
 	getWork(key: string, token: string): SQLiteRetryWork | undefined
 	nextPending(): SQLiteRetryWork | undefined
@@ -70,6 +77,10 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): SQLit
 		recorded INTEGER NOT NULL CHECK (typeof(recorded) = 'integer' AND recorded >= 0)
 	);
 	CREATE TABLE IF NOT EXISTS retry_work_mode (budget_key TEXT PRIMARY KEY);
+	CREATE TABLE IF NOT EXISTS retry_work_strategy (
+		budget_key TEXT PRIMARY KEY,
+		strategy TEXT NOT NULL CHECK (strategy IN ('identified', 'conservative'))
+	);
 	CREATE TABLE IF NOT EXISTS retry_work (
 		budget_key TEXT NOT NULL,
 		token TEXT NOT NULL,
@@ -98,6 +109,8 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): SQLit
 	const updateIntegrity = db.prepare('UPDATE retry_budget_attempt_integrity SET recorded = ? WHERE budget_key = ?')
 	const workMode = db.prepare('SELECT 1 AS present FROM retry_work_mode WHERE budget_key = ?')
 	const activateWorkMode = db.prepare('INSERT OR IGNORE INTO retry_work_mode (budget_key) VALUES (?)')
+	const readWorkStrategy = db.prepare('SELECT strategy FROM retry_work_strategy WHERE budget_key = ?')
+	const insertWorkStrategy = db.prepare('INSERT INTO retry_work_strategy (budget_key, strategy) VALUES (?, ?)')
 	const workCount = db.prepare('SELECT COUNT(*) AS total FROM retry_work WHERE budget_key = ?')
 	const activeCount = db.prepare("SELECT COUNT(*) AS total FROM retry_work WHERE status IN ('pending', 'attempted')")
 	const unmatchedWork = db.prepare(`SELECT 1 AS present FROM retry_work w
@@ -165,6 +178,19 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): SQLit
 
 		const integrityRow = readIntegrity.get(key) as { recorded?: unknown } | undefined
 		const hasWorkMode = Boolean(workMode.get(key))
+		const strategyRow = readWorkStrategy.get(key) as { strategy?: unknown } | undefined
+		const strategy = strategyRow?.strategy
+		if ((hasWorkMode && strategy !== 'identified' && strategy !== 'conservative') || (!hasWorkMode && strategyRow)) {
+			throw new Error('Retry work strategy missing or inconsistent')
+		}
+
+		if (
+			strategy === 'conservative' &&
+			(total > 1 || (total === 1 && !selectAttempt.get(key, CONSERVATIVE_RETRY_TOKEN)))
+		) {
+			throw new Error('Inconsistent conservative retry evidence')
+		}
+
 		const workTotal = (workCount.get(key) as { total?: unknown } | undefined)?.total
 		if (
 			typeof workTotal !== 'number' ||
@@ -187,7 +213,7 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): SQLit
 
 		if (count !== undefined && total > count)
 			throw new Error('inconsistent retry budget: counter below attempt evidence')
-		return { attemptMode, total }
+		return { attemptMode, total, strategy }
 	}
 
 	const decodeWork = (value: unknown): SQLiteRetryWork | undefined => {
@@ -288,8 +314,10 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): SQLit
 				throw error
 			}
 		},
-		acceptWork(key, limit, initial, token, workRef, maxActive, maxRetained) {
+		acceptWork(key, limit, initial, token, workRef, maxActive, maxRetained, strategy = 'identified') {
 			if (
+				(strategy !== 'identified' && strategy !== 'conservative') ||
+				(strategy === 'conservative' && token !== CONSERVATIVE_RETRY_TOKEN) ||
 				typeof key !== 'string' ||
 				!key ||
 				Buffer.byteLength(key) > 4096 ||
@@ -316,8 +344,14 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): SQLit
 				let count = read(key)
 				const evidence = validateEvidence(key, count)
 				const existingMode = Boolean(workMode.get(key))
-				if (existingMode) validateWorkEvidence(key, evidence.total)
-				else if (evidence.total > 0) throw new Error('Existing retry attempts require explicit work migration')
+				if (existingMode) {
+					validateWorkEvidence(key, evidence.total)
+					if (evidence.strategy !== strategy) throw new Error('Retry work strategy mismatch')
+				} else if (evidence.total > 0) throw new Error('Existing retry attempts require explicit work migration')
+				if (!existingMode && strategy === 'conservative' && (count ?? initial) > 0) {
+					throw new Error('Conservative retry history requires explicit migration')
+				}
+
 				insertWorkPolicy.run(maxActive)
 				const policy = readWorkPolicy.get() as { value?: unknown } | undefined
 				if (policy?.value !== maxActive) throw new Error('Retry work capacity mismatch')
@@ -353,6 +387,7 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): SQLit
 				if (!evidence.attemptMode) insertIntegrity.run(key)
 				activateAttemptMode.run(key)
 				activateWorkMode.run(key)
+				if (!existingMode) insertWorkStrategy.run(key, strategy)
 				if (count === undefined) {
 					count = initial
 					insert.run(key, count)

@@ -1,4 +1,8 @@
-/** Driver-neutral durable work contract. Tokens and keys must be established before use. */
+/** One opaque marker per canonical budget identity; not a wire-protocol attempt identifier. */
+export const CONSERVATIVE_RETRY_TOKEN = 'retry-conservative-v1'
+export type RetryWorkStrategy = 'identified' | 'conservative'
+
+/** Driver-neutral durable work contract. Implementations must atomically fence strategies per key. */
 export type RetryWork = { key: string; token: string; workRef: string; state: RetryWorkState }
 export type RetryWorkAcceptance = {
 	status: 'accepted' | 'duplicate' | 'exhausted' | 'full' | 'retention-full'
@@ -13,7 +17,8 @@ export type RetryWorkStore = {
 		token: string,
 		workRef: string,
 		maxActive: number,
-		maxRetained: number
+		maxRetained: number,
+		strategy?: RetryWorkStrategy
 	): MaybePromise<RetryWorkAcceptance>
 	getWork(key: string, token: string): MaybePromise<RetryWork | undefined>
 	/** A keyset scan is not a consistent snapshot across calls. */
