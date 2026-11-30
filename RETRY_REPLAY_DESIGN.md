@@ -57,9 +57,36 @@ when their accepted attempts may be disjoint. The current v2 key deliberately
 uses raw identifiers, and the existing normalizer that removes device information
 is not suitable for device-specific retry identities.
 
+### Concrete counterexamples and evidence still required
+
+- `sendRetryRequest` emits the incoming budget's `count`; with the default
+  ephemeral store, cache loss/restart can make two local charges for the same
+  identity both emit count `1`. This is reproduced in
+  `src/__tests__/Utils/retry-protocol-evidence.test.ts`. Thus `(identity, count)`
+  alone is not proven to distinguish new requests; a persistent receiving-side
+  token ledger cannot repair a remote sender's reused ordinal.
+- The receipt handler collects `attrs.id` and item IDs and applies one retry
+  node's `count` to the resend batch, but there is no evidence that the ordinal
+  describes each item independently. The current fixtures are synthetic tests of
+  this code, not captured wire evidence.
+- `jidNormalizedUser` removes device suffixes. `jidDecode` is permissive: for
+  example, extra device separators may be ignored and non-numeric devices may
+  decode as `NaN`. It must not be used alone to validate retry identity evidence.
+  The existing raw v2 budget key distinguishes PN and LID aliases. These local
+  counterexamples are also covered by the evidence tests.
+- Protocol documentation or representative, privacy-safe traces must establish
+  whether duplicate delivery preserves a stable receipt identifier; how new
+  attempts remain distinguishable after requester restart/cache loss; how IDs,
+  counts and devices relate in multi-message receipts; PN/LID mapping lifetime
+  and contradictions; and the maximum redelivery interval. Traces are evidence
+  of observed behavior, not by themselves a universal guarantee. Without this,
+  automatically accepting a guessed token risks either duplicate sends or
+  suppressing a legitimate retry.
+
 A raw `count`-based token and the correct alias merge are therefore **candidates
-for investigation, not approved wire semantics**. Do not infer a safe expiry
-period from the TTL of a cache or from another implementation's message retention.
+for investigation, not approved wire semantics**. No protocol identity is
+implemented by the experimental service. Do not infer a safe expiry period from
+the TTL of a cache or from another implementation's message retention.
 
 ## Phase 1 transition contract (proposed, not integrated)
 
