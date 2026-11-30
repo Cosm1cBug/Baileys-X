@@ -110,6 +110,24 @@ export class RetryBudget {
 		return this.atomicStore!.apply(key, this.limit, initial, consume)
 	}
 
+	/**
+	 * Atomically consume one caller-identified attempt using the same v2/legacy
+	 * initializer as the ordinary budget path. Never falls back to a non-atomic cache.
+	 */
+	async consumeOnce(
+		identity: RetryBudgetIdentity,
+		token: string
+	): Promise<{ status: 'accepted' | 'duplicate' | 'exhausted'; count: number }> {
+		const key = retryBudgetKey(identity)
+		return this.locks.mutex(key, async () => {
+			const store = this.atomicStore as Partial<RetryBudgetReplayStore> | undefined
+			if (!store || typeof store.consumeOnce !== 'function') throw new Error('Atomic retry attempt store required')
+			const existing = await store.get!(key)
+			const initial = existing === undefined ? await this.readCount(key, identity) : 0
+			return store.consumeOnce(key, this.limit, initial, token)
+		})
+	}
+
 	/** Inspect without consuming; a legacy count may be persisted on first read. */
 	async peek(identity: RetryBudgetIdentity): Promise<RetryBudgetResult> {
 		const key = retryBudgetKey(identity)

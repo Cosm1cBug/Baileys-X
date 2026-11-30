@@ -231,6 +231,36 @@ describeSQLite('SQLite retry budgets', () => {
 		expect(store.get(key)).toBeUndefined()
 	})
 
+	it('imports a legacy budget through consumeOnce and retains the token after restart', async () => {
+		const values = new Map<string, unknown>([['id:peer', 2]])
+		const oldCache = cache(values)
+		const firstBudget = new RetryBudget(
+			oldCache,
+			3,
+			makeLegacyRetryBudgetInitializer(oldCache, 100, () => 1),
+			makeSQLiteRetryBudgetStore(first)
+		)
+		expect(await firstBudget.consumeOnce(identity, 'attempt')).toEqual({ status: 'accepted', count: 3 })
+		expect(values.get('id:peer')).toBe(2)
+		values.clear()
+		const restarted = new RetryBudget(cache(), 3, undefined, makeSQLiteRetryBudgetStore(second))
+		expect(await restarted.consumeOnce(identity, 'attempt')).toEqual({ status: 'duplicate', count: 3 })
+		expect(await restarted.consumeOnce(identity, 'next')).toEqual({ status: 'exhausted', count: 3 })
+	})
+
+	it('rejects a corrupt legacy seed without creating retry state', async () => {
+		const oldCache = cache(new Map<string, unknown>([['id:peer', 'corrupt']]))
+		const store = makeSQLiteRetryBudgetStore(first)
+		const budget = new RetryBudget(
+			oldCache,
+			3,
+			makeLegacyRetryBudgetInitializer(oldCache, 100, () => 1),
+			store
+		)
+		await expect(budget.consumeOnce(identity, 'attempt')).rejects.toThrow('Invalid legacy retry count')
+		expect(store.get(retryBudgetKey(identity))).toBeUndefined()
+	})
+
 	it('stores one migration deadline across independent connections', () => {
 		const a = makeSQLiteRetryBudgetStore(first)
 		const b = makeSQLiteRetryBudgetStore(second)

@@ -111,6 +111,14 @@ describe('retry budget v2 core', () => {
 		}
 	)
 
+	it('requires an atomic attempt-capable store and never falls back to the cache', async () => {
+		const { store, values } = memoryStore()
+		await expect(new RetryBudget(store, 2).consumeOnce(identity, 'attempt')).rejects.toThrow(
+			'Atomic retry attempt store required'
+		)
+		expect(values.size).toBe(0)
+	})
+
 	it('surfaces failed reads and writes instead of accepting an unpersisted attempt', async () => {
 		const { store } = memoryStore()
 		store.get = async () => {
