@@ -13,6 +13,8 @@ export type SQLiteRetryWorkStore = RetryBudgetReplayStore & {
 	): { status: 'accepted' | 'duplicate' | 'exhausted' | 'full'; count: number }
 	getWork(key: string, token: string): SQLiteRetryWork | undefined
 	nextPending(): SQLiteRetryWork | undefined
+	/** One active item after the cursor; repeat scans because concurrent changes are not a snapshot. */
+	nextActive(after?: { key: string; token: string }): SQLiteRetryWork | undefined
 	transitionWork(key: string, token: string, event: RetryWorkEvent): { state: RetryWorkState; sendPermit: boolean }
 }
 
@@ -82,6 +84,14 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): SQLit
 	const activateWorkMode = db.prepare('INSERT OR IGNORE INTO retry_work_mode (budget_key) VALUES (?)')
 	const workCount = db.prepare('SELECT COUNT(*) AS total FROM retry_work WHERE budget_key = ?')
 	const activeCount = db.prepare("SELECT COUNT(*) AS total FROM retry_work WHERE status IN ('pending', 'attempted')")
+	const unmatchedWork = db.prepare(`SELECT 1 AS present FROM retry_work w
+		LEFT JOIN retry_budget_attempt a ON a.budget_key = w.budget_key AND a.token = w.token
+		WHERE w.budget_key = ? AND a.token IS NULL LIMIT 1`)
+	const selectActive = db.prepare(`SELECT budget_key, token, work_ref, status, owner FROM retry_work
+		WHERE status IN ('pending', 'attempted') AND (budget_key > ? OR (budget_key = ? AND token > ?))
+		ORDER BY budget_key, token LIMIT 1`)
+	const selectFirstActive = db.prepare(`SELECT budget_key, token, work_ref, status, owner FROM retry_work
+		WHERE status IN ('pending', 'attempted') ORDER BY budget_key, token LIMIT 1`)
 	const selectWork = db.prepare(
 		'SELECT budget_key, token, work_ref, status, owner FROM retry_work WHERE budget_key = ? AND token = ?'
 	)
@@ -122,7 +132,7 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): SQLit
 			!Number.isSafeInteger(workTotal) ||
 			workTotal < 0 ||
 			(!hasWorkMode && workTotal > 0) ||
-			(hasWorkMode && workTotal !== total)
+			(hasWorkMode && (workTotal !== total || Boolean(unmatchedWork.get(key))))
 		) {
 			throw new Error('inconsistent retry work evidence')
 		}
@@ -190,6 +200,32 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): SQLit
 		},
 		nextPending() {
 			return decodeWork(selectPending.get())
+		},
+		nextActive(after) {
+			if (after && (typeof after.key !== 'string' || !after.key || typeof after.token !== 'string' || !after.token)) {
+				throw new Error('Invalid retry work cursor')
+			}
+
+			db.exec('BEGIN')
+			try {
+				const row = after ? selectActive.get(after.key, after.key, after.token) : selectFirstActive.get()
+				const work = decodeWork(row)
+				if (work) {
+					validateEvidence(work.key, read(work.key))
+					if (!workMode.get(work.key) || !selectAttempt.get(work.key, work.token)) {
+						throw new Error('Retry work evidence missing')
+					}
+				}
+
+				db.exec('COMMIT')
+				return work
+			} catch (error) {
+				try {
+					db.exec('ROLLBACK')
+				} catch {}
+
+				throw error
+			}
 		},
 		transitionWork(key, token, event) {
 			db.exec('BEGIN IMMEDIATE')

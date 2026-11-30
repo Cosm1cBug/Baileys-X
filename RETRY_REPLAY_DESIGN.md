@@ -100,12 +100,17 @@ pending work reference, and serializes transitions across connections. It limits
 active pending/attempted work with a shared database policy. Pending records can
 be inspected after restart, but attempted records are not automatically reclaimed;
 `classify-unknown-after-fence` trusts the caller's assertion and provides no fence.
-The adapter does not yet enumerate abandoned attempts, verify references, derive
+The adapter provides a bounded, keyset-based scan of pending and attempted work,
+validating each result against ledger evidence. The scan is not a stable snapshot
+across calls; recovery must repeat passes and serialize its operational policy.
+Neither scanning nor classifying an attempt fences its owner. Work references are
+opaque and not validated against actual messages. The adapter does not derive
 protocol tokens or normalize identities. Existing tokenized attempts cannot be
 implicitly converted to work records. Older writers are not fenced. Terminal work
 and tokens are retained indefinitely, so the active limit is not an aggregate
-storage bound. Count-based integrity checks do not detect equal-count substitutions
-or loss of all evidence. These APIs are not wired into socket replay.
+storage bound. Cross-checks detect a work/token mismatch but cannot detect
+coordinated equal-count substitutions or loss of all evidence. These APIs are not
+wired into socket replay.
 
 Pending work may be enumerated after restart; an attempted item is not automatically
 reclaimed. A durable implementation must serialize claims and outcomes across

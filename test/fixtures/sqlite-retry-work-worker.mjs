@@ -6,7 +6,27 @@ db.exec('PRAGMA busy_timeout=5000')
 const store = makeSQLiteRetryBudgetStore(db)
 if (process.argv[3] === 'accept') {
 	console.log(store.acceptWork('shared-work', 3, 0, 'attempt', 'reference', 4).status)
-} else {
+} else if (process.argv[3] === 'claim') {
 	console.log(store.transitionWork('shared-work', 'attempt', { type: 'claim', owner: 'owner' }).sendPermit ? 'permit' : 'duplicate')
+} else if (process.argv[3] === 'crash-before-accept-commit') {
+	db.exec('BEGIN IMMEDIATE')
+	db.prepare('INSERT INTO retry_budget VALUES (?, ?)').run('uncommitted', 1)
+	db.prepare('INSERT INTO retry_budget_attempt_mode VALUES (?)').run('uncommitted')
+	db.prepare('INSERT INTO retry_budget_attempt_integrity VALUES (?, ?)').run('uncommitted', 1)
+	db.prepare('INSERT INTO retry_budget_attempt VALUES (?, ?)').run('uncommitted', 'attempt')
+	db.prepare('INSERT INTO retry_work_mode VALUES (?)').run('uncommitted')
+	db.prepare('INSERT INTO retry_work VALUES (?, ?, ?, ?, ?)').run('uncommitted', 'attempt', 'reference', 'pending', null)
+	process.kill(process.pid, 'SIGKILL')
+} else if (process.argv[3] === 'crash-after-accept') {
+	store.acceptWork('crash-work', 3, 0, 'attempt', 'reference', 4)
+	process.kill(process.pid, 'SIGKILL')
+} else if (process.argv[3] === 'crash-after-claim') {
+	store.transitionWork('crash-work', 'attempt', { type: 'claim', owner: 'owner' })
+	process.kill(process.pid, 'SIGKILL')
+} else if (process.argv[3] === 'crash-after-finish') {
+	store.transitionWork('crash-work', 'attempt', { type: 'finish', owner: 'owner', outcome: 'succeeded' })
+	process.kill(process.pid, 'SIGKILL')
+} else {
+	throw new Error('Unknown worker operation')
 }
 db.close()

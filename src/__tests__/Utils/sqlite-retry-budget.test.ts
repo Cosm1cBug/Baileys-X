@@ -397,6 +397,61 @@ describeSQLite('SQLite retry budgets', () => {
 		expect(store.getWork('shared-work', 'attempt')?.state).toEqual({ status: 'attempted', owner: 'owner' })
 	}, 30000)
 
+	it('scans active recovery records in bounded key order and validates their evidence', () => {
+		const store = makeSQLiteRetryBudgetStore(first)
+		store.acceptWork('a', 3, 0, 'two', 'ref', 4)
+		store.acceptWork('a', 3, 0, 'one', 'ref', 4)
+		store.acceptWork('b', 3, 0, 'one', 'ref', 4)
+		store.transitionWork('a', 'two', { type: 'claim', owner: 'owner' })
+		const one = store.nextActive()!
+		const two = store.nextActive(one)!
+		const three = store.nextActive(two)!
+		expect([one.key, one.token, one.state.status]).toEqual(['a', 'one', 'pending'])
+		expect([two.key, two.token, two.state.status]).toEqual(['a', 'two', 'attempted'])
+		expect([three.key, three.token]).toEqual(['b', 'one'])
+		expect(store.nextActive(three)).toBeUndefined()
+		first
+			.prepare('UPDATE retry_budget_attempt SET token = ? WHERE budget_key = ? AND token = ?')
+			.run('substituted', 'a', 'two')
+		expect(() => store.nextActive()).toThrow('inconsistent retry work evidence')
+		expect(() => store.transitionWork('a', 'one', { type: 'claim', owner: 'owner' })).toThrow(
+			'inconsistent retry work evidence'
+		)
+	})
+
+	it('retains committed pending, attempted and outcome states after process termination', async () => {
+		makeSQLiteRetryBudgetStore(first)
+		const worker = join(process.cwd(), 'test/fixtures/sqlite-retry-work-worker.mjs')
+		const execute = promisify(execFile)
+		const crash = async (mode: string) => {
+			try {
+				await execute(process.execPath, ['--import', 'tsx', worker, join(dir, 'retry.db'), mode])
+				throw new Error('Worker did not terminate')
+			} catch (error) {
+				expect((error as { signal?: string }).signal).toBe('SIGKILL')
+			}
+		}
+
+		await crash('crash-before-accept-commit')
+		let restarted = makeSQLiteRetryBudgetStore(second)
+		expect(restarted.get('uncommitted')).toBeUndefined()
+		expect(restarted.getWork('uncommitted', 'attempt')).toBeUndefined()
+		expect(restarted.nextActive()).toBeUndefined()
+		await crash('crash-after-accept')
+		restarted = makeSQLiteRetryBudgetStore(second)
+		expect(restarted.nextActive()?.state).toEqual({ status: 'pending' })
+		expect(restarted.get('crash-work')).toBe(1)
+		await crash('crash-after-claim')
+		restarted = makeSQLiteRetryBudgetStore(second)
+		expect(restarted.nextActive()?.state).toEqual({ status: 'attempted', owner: 'owner' })
+		expect(restarted.transitionWork('crash-work', 'attempt', { type: 'claim', owner: 'owner' }).sendPermit).toBe(false)
+		await crash('crash-after-finish')
+		restarted = makeSQLiteRetryBudgetStore(second)
+		expect(restarted.nextActive()).toBeUndefined()
+		expect(restarted.getWork('crash-work', 'attempt')?.state).toEqual({ status: 'succeeded', owner: 'owner' })
+		expect(restarted.get('crash-work')).toBe(1)
+	}, 30000)
+
 	it('rolls back token, work and counter on pending-work insertion failure', () => {
 		const store = makeSQLiteRetryBudgetStore(first)
 		const key = retryBudgetKey(identity)
