@@ -11,8 +11,7 @@ import { useMultiFileAuthState } from '../..'
  */
 export const makeSession = async () => {
 	// Create a temporary directory for the session files
-	const dir = join(tmpdir(), `baileys-test-session-${Date.now()}`)
-	await fs.mkdir(dir, { recursive: true })
+	const dir = await fs.mkdtemp(join(tmpdir(), 'baileys-test-session-'))
 
 	// Use the multi-file auth state with the temporary directory
 	const { state, saveCreds } = await useMultiFileAuthState(dir)

@@ -174,6 +174,14 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		},
 		config.retryBudgetStore
 	)
+	const reportRetryExhaustion = (direction: 'incoming' | 'outgoing', count: number) => {
+		try {
+			config.onRetryBudgetExhausted?.({ direction, count })
+		} catch (err) {
+			logger.warn({ err }, 'retry budget exhaustion observer failed')
+		}
+	}
+
 	let resendLocks = resendLocksByCache.get(msgRetryCache)
 	if (!resendLocks) {
 		resendLocks = makeKeyedMutex()
@@ -725,6 +733,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 			direction: 'incoming'
 		})
 		if (!budget.accepted) {
+			reportRetryExhaustion('incoming', budget.count)
 			logger.debug({ msgId, retryCount: budget.count }, 'reached retry limit')
 			return
 		}
@@ -1511,6 +1520,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 
 			const budget = await retryBudget.peek({ chat: remoteJid, messageId: id, participant, direction: 'outgoing' })
 			if (!budget.accepted) {
+				reportRetryExhaustion('outgoing', budget.count)
 				logger.debug({ jid: remoteJid, id, retryCount: budget.count }, 'reached retry limit for resend')
 				continue
 			}
@@ -1623,6 +1633,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 
 				const budget = await retryBudget.consume({ chat: remoteJid, messageId: id, participant, direction: 'outgoing' })
 				if (!budget.accepted) {
+					reportRetryExhaustion('outgoing', budget.count)
 					logger.debug({ jid: remoteJid, id, retryCount: budget.count }, 'reached retry limit for resend')
 					return
 				}
