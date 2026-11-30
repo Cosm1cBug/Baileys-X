@@ -426,6 +426,26 @@ describe('makeOfflineNodeProcessor', () => {
 			expect(processor.size()).toBe(0)
 		})
 
+		it('drains a backpressured retained queue on reconnect without requiring a new node', async () => {
+			const processed: string[] = []
+			const transitions: boolean[] = []
+			isWsOpen = false
+			const processor = createBackpressureProcessor(async node => {
+				processed.push(node.attrs.id!)
+			}, transitions)
+			for (let i = 1; i <= 4; i++) processor.enqueue('message', makeNode(`msg-${i}`))
+			expect(processor.isBackpressured()).toBe(true)
+			expect(processor.size()).toBe(4)
+
+			isWsOpen = true
+			processor.resume()
+			processor.resume()
+			await new Promise<void>(resolve => setImmediate(resolve))
+			expect(processed).toEqual(['msg-1', 'msg-2', 'msg-3', 'msg-4'])
+			expect(processor.size()).toBe(0)
+			expect(transitions).toEqual([true, false])
+		})
+
 		it('retains unprocessed nodes while the connection is closed', async () => {
 			const processed: string[] = []
 			const transitions: boolean[] = []

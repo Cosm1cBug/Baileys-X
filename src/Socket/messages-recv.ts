@@ -2402,12 +2402,17 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		// A reconnect creates a fresh underlying websocket that knows nothing
 		// about a pause applied to its predecessor — re-apply it if the
 		// offline backlog is still past the high-water mark
-		if (connection === 'open' && offlineNodeProcessor.isBackpressured()) {
-			logger.warn(
-				{ queueDepth: offlineNodeProcessor.size() },
-				'reconnected with offline queue still backpressured, pausing websocket intake'
-			)
-			ws.pause()
+		if (connection === 'open') {
+			if (offlineNodeProcessor.isBackpressured()) {
+				logger.warn(
+					{ queueDepth: offlineNodeProcessor.size() },
+					'reconnected with offline queue still backpressured, pausing websocket intake'
+				)
+				ws.pause()
+			}
+
+			// A paused socket cannot deliver a new stanza to restart the drain.
+			offlineNodeProcessor.resume()
 		}
 
 		// Flush pending tctoken index save on disconnect to avoid writing after close
