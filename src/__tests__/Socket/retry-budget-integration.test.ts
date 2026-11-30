@@ -58,7 +58,8 @@ function setup(
 	store: CacheStore,
 	maxMsgRetryCount = 2,
 	enableManager = false,
-	retryBudgetStore?: RetryBudgetAtomicStore
+	retryBudgetStore?: RetryBudgetAtomicStore,
+	onRetryBudgetExhausted?: SocketConfig['onRetryBudgetExhausted']
 ) {
 	const handlers = new Map<string, (node: BinaryNode) => Promise<void> | void>()
 	const coordinator = new MessageRetryCoordinator()
@@ -119,6 +120,7 @@ function setup(
 		maxMsgRetryCount,
 		msgRetryCounterCache: store,
 		retryBudgetStore,
+		onRetryBudgetExhausted,
 		getMessage,
 		shouldIgnoreJid: () => false,
 		retryRequestDelayMs: 0,
@@ -142,7 +144,31 @@ function setup(
 }
 
 describe('socket retry budget integration', () => {
-	it('charges each outgoing resend once and retains exhaustion across a new socket', async () => {
+	it('reports rejected incoming and outgoing attempts without identifiers and tolerates observer errors', async () => {
+		const observer = jest
+			.fn<(event: { direction: 'incoming' | 'outgoing'; count: number }) => void>()
+			.mockImplementation(() => {
+				throw new Error('observer failure')
+			})
+		const socket = setup(memoryStore().store, 1, true, undefined, observer)
+		try {
+			const node: BinaryNode = { tag: 'message', attrs: { from: chat, participant, id, t: '1' } }
+			await socket.sock.sendRetryRequest(node)
+			await socket.sock.sendRetryRequest(node)
+			expect(socket.sendNode).toHaveBeenCalledTimes(1)
+			await socket.handlers.get('CB:receipt')!(makeReceipt())
+			await socket.handlers.get('CB:receipt')!(makeReceipt())
+			expect(observer.mock.calls).toEqual([
+				[{ direction: 'incoming', count: 1 }],
+				[{ direction: 'outgoing', count: 1 }]
+			])
+			expect(socket.relayMessage).toHaveBeenCalledTimes(1)
+		} finally {
+			await socket.close()
+		}
+	})
+
+	it('currently charges identical repeated receipts again and retains exhaustion across a new socket', async () => {
 		const { store, values } = memoryStore()
 		const first = setup(store)
 		try {

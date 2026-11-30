@@ -96,6 +96,8 @@ export type SocketConfig = {
 	msgRetryCounterCache?: CacheStore
 	/** Optional durable atomic store for retry budgets; the application owns its lifecycle. */
 	retryBudgetStore?: RetryBudgetAtomicStore
+	/** Called synchronously for each retry attempt rejected by an exhausted budget; no identifiers are included. */
+	onRetryBudgetExhausted?: (event: { direction: 'incoming' | 'outgoing'; count: number }) => void
 	/** provide a cache to store a user's device list */
 	userDevicesCache?: PossiblyExtendedCacheStore
 	/** cache to store call offers */
