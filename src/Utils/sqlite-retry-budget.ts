@@ -1,11 +1,27 @@
 import type { RetryBudgetReplayStore } from './retry-budget'
+import { type RetryWorkEvent, type RetryWorkState, transitionRetryWork } from './retry-work-state'
+
+export type SQLiteRetryWork = { key: string; token: string; workRef: string; state: RetryWorkState }
+export type SQLiteRetryWorkStore = RetryBudgetReplayStore & {
+	acceptWork(
+		key: string,
+		limit: number,
+		initial: number,
+		token: string,
+		workRef: string,
+		maxActive: number
+	): { status: 'accepted' | 'duplicate' | 'exhausted' | 'full'; count: number }
+	getWork(key: string, token: string): SQLiteRetryWork | undefined
+	nextPending(): SQLiteRetryWork | undefined
+	transitionWork(key: string, token: string, event: RetryWorkEvent): { state: RetryWorkState; sendPermit: boolean }
+}
 
 /** Minimal synchronous SQLite API compatible with better-sqlite3 and node:sqlite. */
 export type RetryBudgetSQLiteDatabase = {
 	exec(sql: string): unknown
 	prepare(sql: string): {
-		get(...params: (string | number)[]): unknown
-		run(...params: (string | number)[]): unknown
+		get(...params: (string | number | null)[]): unknown
+		run(...params: (string | number | null)[]): unknown
 	}
 }
 
@@ -14,7 +30,7 @@ export type RetryBudgetSQLiteDatabase = {
  * Do not close the connection while sockets use it. Counters are intentionally not expired.
  * Configure WAL and a busy timeout on the connection before constructing this adapter.
  */
-export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): RetryBudgetReplayStore {
+export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): SQLiteRetryWorkStore {
 	db.exec(`CREATE TABLE IF NOT EXISTS retry_budget (
 		budget_key TEXT PRIMARY KEY,
 		attempts INTEGER NOT NULL CHECK (typeof(attempts) = 'integer' AND attempts >= 0)
@@ -34,6 +50,20 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): Retry
 	CREATE TABLE IF NOT EXISTS retry_budget_attempt_integrity (
 		budget_key TEXT PRIMARY KEY,
 		recorded INTEGER NOT NULL CHECK (typeof(recorded) = 'integer' AND recorded >= 0)
+	);
+	CREATE TABLE IF NOT EXISTS retry_work_mode (budget_key TEXT PRIMARY KEY);
+	CREATE TABLE IF NOT EXISTS retry_work (
+		budget_key TEXT NOT NULL,
+		token TEXT NOT NULL,
+		work_ref TEXT NOT NULL,
+		status TEXT NOT NULL CHECK (status IN ('pending','attempted','succeeded','failed','unknown','cancelled')),
+		owner TEXT,
+		PRIMARY KEY (budget_key, token)
+	);
+	CREATE INDEX IF NOT EXISTS retry_work_status ON retry_work (status);
+	CREATE TABLE IF NOT EXISTS retry_work_policy (
+		name TEXT PRIMARY KEY,
+		value INTEGER NOT NULL CHECK (typeof(value) = 'integer' AND value > 0)
 	)`)
 	const select = db.prepare('SELECT attempts FROM retry_budget WHERE budget_key = ?')
 	const insert = db.prepare('INSERT INTO retry_budget (budget_key, attempts) VALUES (?, ?)')
@@ -48,6 +78,22 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): Retry
 	const readIntegrity = db.prepare('SELECT recorded FROM retry_budget_attempt_integrity WHERE budget_key = ?')
 	const insertIntegrity = db.prepare('INSERT INTO retry_budget_attempt_integrity (budget_key, recorded) VALUES (?, 0)')
 	const updateIntegrity = db.prepare('UPDATE retry_budget_attempt_integrity SET recorded = ? WHERE budget_key = ?')
+	const workMode = db.prepare('SELECT 1 AS present FROM retry_work_mode WHERE budget_key = ?')
+	const activateWorkMode = db.prepare('INSERT OR IGNORE INTO retry_work_mode (budget_key) VALUES (?)')
+	const workCount = db.prepare('SELECT COUNT(*) AS total FROM retry_work WHERE budget_key = ?')
+	const activeCount = db.prepare("SELECT COUNT(*) AS total FROM retry_work WHERE status IN ('pending', 'attempted')")
+	const selectWork = db.prepare(
+		'SELECT budget_key, token, work_ref, status, owner FROM retry_work WHERE budget_key = ? AND token = ?'
+	)
+	const selectPending = db.prepare(
+		"SELECT budget_key, token, work_ref, status, owner FROM retry_work WHERE status = 'pending' ORDER BY budget_key, token LIMIT 1"
+	)
+	const insertWork = db.prepare(
+		"INSERT INTO retry_work (budget_key, token, work_ref, status, owner) VALUES (?, ?, ?, 'pending', NULL)"
+	)
+	const updateWork = db.prepare('UPDATE retry_work SET status = ?, owner = ? WHERE budget_key = ? AND token = ?')
+	const insertWorkPolicy = db.prepare("INSERT OR IGNORE INTO retry_work_policy (name, value) VALUES ('max_active', ?)")
+	const readWorkPolicy = db.prepare("SELECT value FROM retry_work_policy WHERE name = 'max_active'")
 
 	const read = (key: string): number | undefined => {
 		const row = select.get(key) as { attempts?: unknown } | undefined
@@ -69,7 +115,19 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): Retry
 		}
 
 		const integrityRow = readIntegrity.get(key) as { recorded?: unknown } | undefined
-		const attemptMode = Boolean(readAttemptMode.get(key)) || total > 0 || integrityRow !== undefined
+		const hasWorkMode = Boolean(workMode.get(key))
+		const workTotal = (workCount.get(key) as { total?: unknown } | undefined)?.total
+		if (
+			typeof workTotal !== 'number' ||
+			!Number.isSafeInteger(workTotal) ||
+			workTotal < 0 ||
+			(!hasWorkMode && workTotal > 0) ||
+			(hasWorkMode && workTotal !== total)
+		) {
+			throw new Error('inconsistent retry work evidence')
+		}
+
+		const attemptMode = Boolean(readAttemptMode.get(key)) || total > 0 || integrityRow !== undefined || hasWorkMode
 		if (count === undefined && attemptMode) throw new Error('Retry attempts have no budget counter')
 		if (attemptMode) {
 			const recorded = integrityRow?.recorded
@@ -83,8 +141,151 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): Retry
 		return { attemptMode, total }
 	}
 
+	const decodeWork = (value: unknown): SQLiteRetryWork | undefined => {
+		if (value === undefined) return undefined
+		const row = value as {
+			budget_key?: unknown
+			token?: unknown
+			work_ref?: unknown
+			status?: unknown
+			owner?: unknown
+		}
+		if (
+			typeof row.budget_key !== 'string' ||
+			!row.budget_key ||
+			typeof row.token !== 'string' ||
+			!row.token ||
+			typeof row.work_ref !== 'string' ||
+			!row.work_ref
+		)
+			throw new Error('Invalid retry work record')
+		let state: RetryWorkState
+		if (row.status === 'pending' || row.status === 'cancelled') {
+			if (row.owner !== null) throw new Error('Invalid retry work owner')
+			state = { status: row.status }
+		} else if (
+			row.status === 'attempted' ||
+			row.status === 'succeeded' ||
+			row.status === 'failed' ||
+			row.status === 'unknown'
+		) {
+			if (typeof row.owner !== 'string' || !row.owner || Buffer.byteLength(row.owner) > 256)
+				throw new Error('Invalid retry work owner')
+			state = { status: row.status, owner: row.owner }
+		} else throw new Error('Invalid retry work state')
+		return { key: row.budget_key, token: row.token, workRef: row.work_ref, state }
+	}
+
+	const validateWorkEvidence = (key: string, total: number) => {
+		const row = workCount.get(key) as { total?: unknown } | undefined
+		if (typeof row?.total !== 'number' || !Number.isSafeInteger(row.total) || row.total < 0 || row.total !== total) {
+			throw new Error('inconsistent retry work evidence')
+		}
+	}
+
 	return {
 		get: read,
+		getWork(key, token) {
+			return decodeWork(selectWork.get(key, token))
+		},
+		nextPending() {
+			return decodeWork(selectPending.get())
+		},
+		transitionWork(key, token, event) {
+			db.exec('BEGIN IMMEDIATE')
+			try {
+				const count = read(key)
+				const evidence = validateEvidence(key, count)
+				if (!workMode.get(key)) throw new Error('Retry work mode missing')
+				validateWorkEvidence(key, evidence.total)
+				const work = decodeWork(selectWork.get(key, token))
+				if (!work || !selectAttempt.get(key, token)) throw new Error('Retry work not found')
+				const result = transitionRetryWork(work.state, event)
+				const owner = 'owner' in result.state ? result.state.owner : null
+				updateWork.run(result.state.status, owner, key, token)
+				db.exec('COMMIT')
+				return result
+			} catch (error) {
+				try {
+					db.exec('ROLLBACK')
+				} catch {}
+
+				throw error
+			}
+		},
+		acceptWork(key, limit, initial, token, workRef, maxActive) {
+			if (
+				typeof key !== 'string' ||
+				!key ||
+				typeof token !== 'string' ||
+				!token ||
+				Buffer.byteLength(token) > 256 ||
+				typeof workRef !== 'string' ||
+				!workRef ||
+				Buffer.byteLength(workRef) > 1024 ||
+				!Number.isSafeInteger(limit) ||
+				limit < 0 ||
+				!Number.isSafeInteger(initial) ||
+				initial < 0 ||
+				!Number.isSafeInteger(maxActive) ||
+				maxActive < 1 ||
+				maxActive > 1000000
+			)
+				throw new Error('Invalid retry work acceptance')
+			db.exec('BEGIN IMMEDIATE')
+			try {
+				let count = read(key)
+				const evidence = validateEvidence(key, count)
+				const existingMode = Boolean(workMode.get(key))
+				if (existingMode) validateWorkEvidence(key, evidence.total)
+				else if (evidence.total > 0) throw new Error('Existing retry attempts require explicit work migration')
+				insertWorkPolicy.run(maxActive)
+				const policy = readWorkPolicy.get() as { value?: unknown } | undefined
+				if (policy?.value !== maxActive) throw new Error('Retry work capacity mismatch')
+				if (selectAttempt.get(key, token)) {
+					const work = decodeWork(selectWork.get(key, token))
+					if (!work || work.workRef !== workRef || count === undefined) throw new Error('Contradictory retry work')
+					db.exec('COMMIT')
+					return { status: 'duplicate', count }
+				}
+
+				const current = count ?? initial
+				if (current >= limit) {
+					db.exec('ROLLBACK')
+					return { status: 'exhausted', count: current }
+				}
+
+				const active = (activeCount.get() as { total?: unknown } | undefined)?.total
+				if (typeof active !== 'number' || !Number.isSafeInteger(active) || active < 0)
+					throw new Error('Invalid retry work capacity')
+				if (active >= maxActive) {
+					db.exec('ROLLBACK')
+					return { status: 'full', count: current }
+				}
+
+				if (!evidence.attemptMode) insertIntegrity.run(key)
+				activateAttemptMode.run(key)
+				activateWorkMode.run(key)
+				if (count === undefined) {
+					count = initial
+					insert.run(key, count)
+				}
+
+				insertAttempt.run(key, token)
+				insertWork.run(key, token, workRef)
+				updateIntegrity.run(evidence.total + 1, key)
+				count++
+				update.run(count, key)
+				db.exec('COMMIT')
+				return { status: 'accepted', count }
+			} catch (error) {
+				try {
+					db.exec('ROLLBACK')
+				} catch {}
+
+				throw error
+			}
+		},
 		legacyDeadline(windowMs) {
 			if (!Number.isSafeInteger(windowMs) || windowMs < 0) throw new Error('Invalid legacy retry migration window')
 			const deadline = Date.now() + windowMs
@@ -114,6 +315,7 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): Retry
 			try {
 				let count = read(key)
 				const evidence = validateEvidence(key, count)
+				if (workMode.get(key)) throw new Error('Retry budget requires work acceptance')
 				if (!evidence.attemptMode) insertIntegrity.run(key)
 				activateAttemptMode.run(key)
 				if (selectAttempt.get(key, token)) {

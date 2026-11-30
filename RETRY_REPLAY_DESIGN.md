@@ -95,6 +95,18 @@ reference; token/identity derivation and reference storage are separate gates.
   work requires explicit operational handling rather than a refund. A network
   failure can be ambiguous and must not be interpreted as proof of non-delivery.
 
+The experimental SQLite adapter now atomically commits acceptance, token and a
+pending work reference, and serializes transitions across connections. It limits
+active pending/attempted work with a shared database policy. Pending records can
+be inspected after restart, but attempted records are not automatically reclaimed;
+`classify-unknown-after-fence` trusts the caller's assertion and provides no fence.
+The adapter does not yet enumerate abandoned attempts, verify references, derive
+protocol tokens or normalize identities. Existing tokenized attempts cannot be
+implicitly converted to work records. Older writers are not fenced. Terminal work
+and tokens are retained indefinitely, so the active limit is not an aggregate
+storage bound. Count-based integrity checks do not detect equal-count substitutions
+or loss of all evidence. These APIs are not wired into socket replay.
+
 Pending work may be enumerated after restart; an attempted item is not automatically
 reclaimed. A durable implementation must serialize claims and outcomes across
 processes, reject invalid or corrupt transitions, bound pending/attempted work, and
@@ -121,7 +133,8 @@ The durable ledger must separate at least:
 Never mark a work item successful solely because budget consumption committed.
 Define cancellation, revocation, lease expiry, shutdown and bounded backlog
 behavior before implementing recovery. Persist and expose outcomes separately
-from the budget ledger; the current SQLite primitive does not do this.
+from the budget ledger; the experimental SQLite work records do this, but are not
+yet integrated with socket sends or a complete recovery procedure.
 
 ## Required verification before socket integration
 

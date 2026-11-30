@@ -345,6 +345,99 @@ describeSQLite('SQLite retry budgets', () => {
 		expect(store.get(retryBudgetKey(identity))).toBeUndefined()
 	})
 
+	it('atomically accepts and recovers bounded work without charging duplicate receipts', () => {
+		const a = makeSQLiteRetryBudgetStore(first)
+		const b = makeSQLiteRetryBudgetStore(second)
+		const key = retryBudgetKey(identity)
+		expect(a.acceptWork(key, 3, 0, 'attempt', 'ref-1', 1)).toEqual({ status: 'accepted', count: 1 })
+		expect(b.acceptWork(key, 3, 0, 'attempt', 'ref-1', 1)).toEqual({ status: 'duplicate', count: 1 })
+		expect(() => b.acceptWork(key, 3, 0, 'attempt', 'other', 1)).toThrow('Contradictory')
+		expect(b.acceptWork(key, 3, 0, 'next', 'ref-2', 1)).toEqual({ status: 'full', count: 1 })
+		expect(b.nextPending()).toEqual({ key, token: 'attempt', workRef: 'ref-1', state: { status: 'pending' } })
+		expect(b.transitionWork(key, 'attempt', { type: 'claim', owner: 'worker-a' }).sendPermit).toBe(true)
+		expect(a.transitionWork(key, 'attempt', { type: 'claim', owner: 'worker-a' }).sendPermit).toBe(false)
+		expect(() => a.transitionWork(key, 'attempt', { type: 'claim', owner: 'worker-b' })).toThrow()
+		expect(a.nextPending()).toBeUndefined()
+		expect(b.acceptWork(key, 3, 0, 'next', 'ref-2', 1)).toEqual({ status: 'full', count: 1 })
+		expect(
+			b.transitionWork(key, 'attempt', { type: 'finish', owner: 'worker-a', outcome: 'failed' }).state.status
+		).toBe('failed')
+		expect(a.get(key)).toBe(1)
+		expect(a.acceptWork(key, 3, 0, 'next', 'ref-2', 1)).toEqual({ status: 'accepted', count: 2 })
+		expect(() => a.consumeOnce(key, 3, 0, 'third')).toThrow('requires work acceptance')
+	})
+
+	it('commits one acceptance and grants one claim across worker processes', async () => {
+		makeSQLiteRetryBudgetStore(first)
+		const worker = join(process.cwd(), 'test/fixtures/sqlite-retry-work-worker.mjs')
+		const execute = promisify(execFile)
+		const run = (mode: string) =>
+			Promise.all(
+				Array.from({ length: 4 }, () =>
+					execute(process.execPath, ['--import', 'tsx', worker, join(dir, 'retry.db'), mode])
+				)
+			)
+		const accepted = await run('accept')
+		expect(accepted.map(result => result.stdout.trim()).sort()).toEqual([
+			'accepted',
+			'duplicate',
+			'duplicate',
+			'duplicate'
+		])
+		const claimed = await run('claim')
+		expect(claimed.map(result => result.stdout.trim()).sort()).toEqual([
+			'duplicate',
+			'duplicate',
+			'duplicate',
+			'permit'
+		])
+		const store = makeSQLiteRetryBudgetStore(second)
+		expect(store.get('shared-work')).toBe(1)
+		expect(store.nextPending()).toBeUndefined()
+		expect(store.getWork('shared-work', 'attempt')?.state).toEqual({ status: 'attempted', owner: 'owner' })
+	}, 30000)
+
+	it('rolls back token, work and counter on pending-work insertion failure', () => {
+		const store = makeSQLiteRetryBudgetStore(first)
+		const key = retryBudgetKey(identity)
+		first.exec("CREATE TRIGGER fail_work BEFORE INSERT ON retry_work BEGIN SELECT RAISE(ABORT, 'failure'); END")
+		expect(() => store.acceptWork(key, 3, 0, 'attempt', 'ref', 2)).toThrow()
+		expect(store.get(key)).toBeUndefined()
+		expect(store.getWork(key, 'attempt')).toBeUndefined()
+		first.exec('DROP TRIGGER fail_work')
+		expect(store.acceptWork(key, 3, 0, 'attempt', 'ref', 2)).toEqual({ status: 'accepted', count: 1 })
+	})
+
+	it('never grants a send permit when the claim write fails', () => {
+		const store = makeSQLiteRetryBudgetStore(first)
+		const key = retryBudgetKey(identity)
+		store.acceptWork(key, 3, 0, 'attempt', 'ref', 2)
+		first.exec("CREATE TRIGGER fail_claim BEFORE UPDATE ON retry_work BEGIN SELECT RAISE(ABORT, 'failure'); END")
+		expect(() => store.transitionWork(key, 'attempt', { type: 'claim', owner: 'owner' })).toThrow()
+		expect(store.getWork(key, 'attempt')?.state).toEqual({ status: 'pending' })
+		expect(store.get(key)).toBe(1)
+		first.exec('DROP TRIGGER fail_claim')
+		expect(store.transitionWork(key, 'attempt', { type: 'claim', owner: 'owner' }).sendPermit).toBe(true)
+	})
+
+	it('classifies an abandoned attempted send as unknown without permitting replay', () => {
+		const store = makeSQLiteRetryBudgetStore(first)
+		const key = retryBudgetKey(identity)
+		store.acceptWork(key, 3, 0, 'attempt', 'ref', 2)
+		store.transitionWork(key, 'attempt', { type: 'claim', owner: 'old-owner' })
+		const restarted = makeSQLiteRetryBudgetStore(second)
+		expect(restarted.nextPending()).toBeUndefined()
+		expect(
+			restarted.transitionWork(key, 'attempt', { type: 'classify-unknown-after-fence', owner: 'old-owner' }).state
+				.status
+		).toBe('unknown')
+		expect(() =>
+			store.transitionWork(key, 'attempt', { type: 'finish', owner: 'old-owner', outcome: 'succeeded' })
+		).toThrow()
+		expect(() => restarted.transitionWork(key, 'attempt', { type: 'claim', owner: 'new-owner' })).toThrow()
+		expect(restarted.get(key)).toBe(1)
+	})
+
 	it('stores one migration deadline across independent connections', () => {
 		const a = makeSQLiteRetryBudgetStore(first)
 		const b = makeSQLiteRetryBudgetStore(second)
