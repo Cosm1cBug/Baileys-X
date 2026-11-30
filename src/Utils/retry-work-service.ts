@@ -1,0 +1,118 @@
+import type { RetryWork, RetryWorkAcceptance, RetryWorkStore, RetryWorkTransition } from './retry-work-state'
+
+/** Identifier-free operation observations. Events count calls, not necessarily unique work items. */
+export type RetryWorkObservation =
+	| { operation: 'accept'; result: RetryWorkAcceptance['status'] }
+	| { operation: 'claim'; result: 'permitted' | 'duplicate' }
+	| { operation: 'finish'; result: 'succeeded' | 'failed' }
+	| { operation: 'cancel'; result: 'cancelled' }
+	| { operation: 'inspect'; result: 'pending' | 'attempted' | 'empty' }
+	| { operation: 'error'; during: 'accept' | 'claim' | 'finish' | 'cancel' | 'inspect' }
+
+export type RetryWorkServiceOptions = {
+	limit: number
+	maxActive: number
+	/** Synchronous, identifier-free observation; exceptions do not alter committed work. */
+	observe?: (event: RetryWorkObservation) => void
+}
+
+/**
+ * Experimental storage-independent orchestration. It does not derive protocol
+ * identity, migrate counters, send messages, fence owners, or authorize recovery.
+ * Only use inputs whose canonical identity and attempt token have been established
+ * by a trusted protocol layer. It is not integrated into the socket retry path.
+ */
+export class RetryWorkService {
+	constructor(
+		private readonly store: RetryWorkStore,
+		private readonly options: RetryWorkServiceOptions
+	) {
+		if (!Number.isSafeInteger(options.limit) || options.limit < 0) throw new Error('Invalid retry work limit')
+		if (!Number.isSafeInteger(options.maxActive) || options.maxActive < 1 || options.maxActive > 1000000) {
+			throw new Error('Invalid retry work capacity')
+		}
+
+		this.options = { ...options }
+	}
+
+	private observe(event: RetryWorkObservation) {
+		try {
+			this.options.observe?.(event)
+		} catch {
+			// A monitoring failure must never hide a committed claim or acceptance.
+		}
+	}
+
+	private async run<T>(operation: 'accept' | 'claim' | 'finish' | 'cancel' | 'inspect', fn: () => T | Promise<T>) {
+		try {
+			return await fn()
+		} catch (error) {
+			this.observe({ operation: 'error', during: operation })
+			throw error
+		}
+	}
+
+	/** initial must be derived from a separately fenced migration, not assumed to be zero for existing state. */
+	async accept(input: { key: string; token: string; workRef: string; initial: number }): Promise<RetryWorkAcceptance> {
+		const result = await this.run('accept', () =>
+			this.store.acceptWork(
+				input.key,
+				this.options.limit,
+				input.initial,
+				input.token,
+				input.workRef,
+				this.options.maxActive
+			)
+		)
+		this.observe({ operation: 'accept', result: result.status })
+		return result
+	}
+
+	/** True only for the first durably committed claim. This service performs no network operation. */
+	async claim(key: string, token: string, owner: string): Promise<RetryWorkTransition> {
+		const result = await this.run('claim', () => this.store.transitionWork(key, token, { type: 'claim', owner }))
+		this.observe({ operation: 'claim', result: result.sendPermit ? 'permitted' : 'duplicate' })
+		return result
+	}
+
+	async finish(
+		key: string,
+		token: string,
+		owner: string,
+		outcome: 'succeeded' | 'failed'
+	): Promise<RetryWorkTransition> {
+		const result = await this.run('finish', () =>
+			this.store.transitionWork(key, token, { type: 'finish', owner, outcome })
+		)
+		this.observe({ operation: 'finish', result: outcome })
+		return result
+	}
+
+	async cancel(key: string, token: string): Promise<RetryWorkTransition> {
+		const result = await this.run('cancel', () => this.store.transitionWork(key, token, { type: 'cancel' }))
+		this.observe({ operation: 'cancel', result: 'cancelled' })
+		return result
+	}
+
+	/**
+	 * Inspect one active record after a cursor; attempted work requires external
+	 * fencing and reconciliation, never automatic reclaim. Concurrent changes may
+	 * be missed; repeat passes. This is not a snapshot or an ownership claim.
+	 */
+	async inspectNext(after?: { key: string; token: string }): Promise<RetryWork | undefined> {
+		const work = await this.run('inspect', async () => {
+			const next = await this.store.nextActive(after)
+			if (next && next.state.status !== 'pending' && next.state.status !== 'attempted') {
+				throw new Error('Invalid active retry work')
+			}
+
+			return next
+		})
+
+		this.observe({
+			operation: 'inspect',
+			result: !work ? 'empty' : work.state.status === 'pending' ? 'pending' : 'attempted'
+		})
+		return work
+	}
+}

@@ -7,6 +7,7 @@ import { promisify } from 'node:util'
 import type { CacheStore } from '../../Types/Socket'
 import { RetryBudget, retryBudgetKey } from '../../Utils/retry-budget'
 import { makeLegacyRetryBudgetInitializer } from '../../Utils/retry-budget-migration'
+import { RetryWorkService } from '../../Utils/retry-work-service'
 import type { RetryWorkStore } from '../../Utils/retry-work-state'
 import {
 	configureSQLiteRetryDatabase,
@@ -398,6 +399,31 @@ describe.each([
 		expect(a.get(key)).toBe(1)
 		expect(a.acceptWork(key, 3, 0, 'next', 'ref-2', 1)).toEqual({ status: 'accepted', count: 2 })
 		expect(() => a.consumeOnce(key, 3, 0, 'third')).toThrow('requires work acceptance')
+	})
+
+	it('routes durable work through services sharing the same authority across connections', async () => {
+		const a = new RetryWorkService(makeSQLiteRetryBudgetStore(first), {
+			limit: 2,
+			maxActive: 2,
+			observe: () => {
+				throw new Error('observer')
+			}
+		})
+		const b = new RetryWorkService(makeSQLiteRetryBudgetStore(second), { limit: 2, maxActive: 2 })
+		const input = { key: 'service-key', token: 'token', workRef: 'reference', initial: 0 }
+		const outcomes = await Promise.all([a.accept(input), b.accept(input)])
+		expect(outcomes.map(result => result.status).sort()).toEqual(['accepted', 'duplicate'])
+		expect((await b.inspectNext())?.state.status).toBe('pending')
+		const claims = await Promise.all([
+			a.claim(input.key, input.token, 'owner'),
+			b.claim(input.key, input.token, 'owner')
+		])
+		expect(claims.filter(claim => claim.sendPermit)).toHaveLength(1)
+		expect((await b.inspectNext())?.state.status).toBe('attempted')
+		await a.finish(input.key, input.token, 'owner', 'failed')
+		expect(await b.inspectNext()).toBeUndefined()
+		expect(makeSQLiteRetryBudgetStore(second).get(input.key)).toBe(1)
+		await expect(b.claim(input.key, input.token, 'other')).rejects.toThrow()
 	})
 
 	it('commits one acceptance and grants one claim across worker processes', async () => {

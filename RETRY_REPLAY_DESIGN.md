@@ -101,8 +101,15 @@ timeout on each connection. The storage-facing work contract is driver-neutral;
 its callers must await either synchronous or asynchronous implementations. The
 same SQLite tests run against better-sqlite3 and, where available, node:sqlite,
 including separate-process writers. Native driver dependencies remain optional
-for consumers. The future socket path must go through a retry service rather than
-issuing database operations directly; that service is not yet implemented.
+for consumers. The experimental `RetryWorkService` wraps the driver-neutral
+store for acceptance, claims, outcomes, cancellation and one-at-a-time recovery
+inspection. It accepts pre-established opaque keys and tokens; it does not derive
+or validate protocol identity, migrate existing budgets, send messages, or fence
+owners. Its identifier-free synchronous observations count operations, including
+idempotent calls; errors include invalid transitions as well as storage failures.
+It never automatically reclaims attempted work. The future socket path must go
+through a retry service rather than issuing database operations directly; no such
+socket integration is enabled.
 
 The experimental SQLite adapter now atomically commits acceptance, token and a
 pending work reference, and serializes transitions across connections. It limits
