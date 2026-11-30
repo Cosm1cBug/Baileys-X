@@ -64,7 +64,15 @@ is not suitable for device-specific retry identities.
   identity both emit count `1`. This is reproduced in
   `src/__tests__/Utils/retry-protocol-evidence.test.ts`. Thus `(identity, count)`
   alone is not proven to distinguish new requests; a persistent receiving-side
-  token ledger cannot repair a remote sender's reused ordinal.
+  token ledger cannot repair a remote sender's reused ordinal. A socket-level
+  regression also invokes the actual `sendRetryRequest` twice with the same
+  message, clears its ephemeral cache between calls, and observes identical
+  emitted receipt nodes (including registration) in
+  `src/__tests__/Socket/retry-budget-integration.test.ts`. This demonstrates an
+  indistinguishable-input case in the local implementation: no deterministic
+  receiver using those identical receipt bytes can distinguish retransmission
+  from a later request after state loss. The test uses synthetic input and does
+  not make claims about behavior of other clients or servers.
 - The receipt handler collects `attrs.id` and item IDs and applies one retry
   node's `count` to the resend batch, but there is no evidence that the ordinal
   describes each item independently. The current fixtures are synthetic tests of

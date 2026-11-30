@@ -144,6 +144,28 @@ function setup(
 }
 
 describe('socket retry budget integration', () => {
+	it('can emit indistinguishable retry receipts after its ephemeral budget is lost', async () => {
+		const { store } = memoryStore()
+		const socket = setup(store, 5, true)
+		try {
+			const node: BinaryNode = { tag: 'message', attrs: { from: chat, participant, id, t: '1' } }
+			await socket.sock.sendRetryRequest(node)
+			await store.flushAll()
+			await socket.sock.sendRetryRequest(node)
+			expect(socket.sendNode).toHaveBeenCalledTimes(2)
+			const first = socket.sendNode.mock.calls[0]?.[0]
+			const second = socket.sendNode.mock.calls[1]?.[0]
+			expect(first).toEqual(second)
+			expect(first?.content).toEqual(
+				expect.arrayContaining([
+					expect.objectContaining({ tag: 'retry', attrs: expect.objectContaining({ id, count: '1' }) })
+				])
+			)
+		} finally {
+			await socket.close()
+		}
+	})
+
 	it('reports rejected incoming and outgoing attempts without identifiers and tolerates observer errors', async () => {
 		const observer = jest
 			.fn<(event: { direction: 'incoming' | 'outgoing'; count: number }) => void>()
