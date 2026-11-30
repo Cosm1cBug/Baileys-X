@@ -1,3 +1,23 @@
+/** Driver-neutral durable work contract. Tokens and keys must be established before use. */
+export type RetryWork = { key: string; token: string; workRef: string; state: RetryWorkState }
+export type RetryWorkAcceptance = { status: 'accepted' | 'duplicate' | 'exhausted' | 'full'; count: number }
+type MaybePromise<T> = T | Promise<T>
+export type RetryWorkStore = {
+	acceptWork(
+		key: string,
+		limit: number,
+		initial: number,
+		token: string,
+		workRef: string,
+		maxActive: number
+	): MaybePromise<RetryWorkAcceptance>
+	getWork(key: string, token: string): MaybePromise<RetryWork | undefined>
+	/** A keyset scan is not a consistent snapshot across calls. */
+	nextActive(after?: { key: string; token: string }): MaybePromise<RetryWork | undefined>
+	/** A send permit is returned only after the claim is committed. Fencing is external. */
+	transitionWork(key: string, token: string, event: RetryWorkEvent): MaybePromise<RetryWorkTransition>
+}
+
 /** Pure transition contract only. No persistence, claims, or network effects are performed here. */
 export type RetryWorkState =
 	| { status: 'pending' }

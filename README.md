@@ -400,13 +400,11 @@ Retry budgets are separate from authentication state and temporary metadata cach
 ```ts
 import Database from 'better-sqlite3'
 import { mkdirSync } from 'node:fs'
-import makeWASocket, { makeSQLiteRetryBudgetStore, useMultiFileAuthState } from '@whiskeysockets/baileys'
+import makeWASocket, { configureSQLiteRetryDatabase, makeSQLiteRetryBudgetStore, useMultiFileAuthState } from '@whiskeysockets/baileys'
 
 mkdirSync('./data', { recursive: true })
 const db = new Database('./data/retry-budget.db')
-db.pragma('journal_mode = WAL')
-db.pragma('busy_timeout = 5000')
-db.pragma('synchronous = NORMAL')
+configureSQLiteRetryDatabase(db) // WAL, synchronous=FULL, busy_timeout=5000; verifies settings
 
 const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys')
 const sock = makeWASocket({
@@ -420,7 +418,7 @@ sock.ev.on('creds.update', saveCreds)
 // On shutdown, stop the socket and wait for in-flight operations before db.close().
 ```
 
-The adapter uses `BEGIN IMMEDIATE` to initialize, check, and increment a counter atomically, including across connections to the same SQLite database. It never expires or deletes counters; monitor database growth and backups deliberately. There is no proven safe automatic pruning horizon: deleting a row can reset an exhausted budget and allow a replay. Do not prune live retry records without an application-specific, verified retention policy. Use one database per WhatsApp account: keys do not include the local account. Use SQLite on storage with reliable SQLite locking; this is not a Redis or multi-host coordination adapter. WAL and `synchronous = NORMAL` have power-loss durability trade-offs; select SQLite settings appropriate for your environment. SQLite calls are synchronous and can block the event loop while waiting for locks.
+The adapter uses `BEGIN IMMEDIATE` to initialize, check, and increment a counter atomically, including across connections to the same SQLite database. It never expires or deletes counters; monitor database growth and backups deliberately. There is no proven safe automatic pruning horizon: deleting a row can reset an exhausted budget and allow a replay. Do not prune live retry records without an application-specific, verified retention policy. Use one database per WhatsApp account: keys do not include the local account. Use SQLite on storage with reliable SQLite locking; this is not a Redis or multi-host coordination adapter. Configure every connection before use; `synchronous` and the busy timeout are connection-specific. The helper requires a file-backed database and verifies WAL and `synchronous = FULL`, but storage and filesystem behavior still determine actual power-loss durability. SQLite calls are synchronous and can block the event loop while waiting for locks.
 
 For an upgrade, keep the previous retry cache available while missing SQLite rows are initialized. A lost or expired old cache cannot be recovered by SQLite. Stop old writers before migrating; mixed old/new workers and independently different legacy caches cannot safely coordinate migration. SQLite persists an upper bound for its legacy migration window; the old cache's deadline may stop migration earlier. Once a SQLite row exists, the SQLite counter is authoritative.
 

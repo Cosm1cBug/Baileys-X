@@ -27,6 +27,21 @@ export type RetryBudgetSQLiteDatabase = {
 	}
 }
 
+/** Configure and verify an application-owned, file-backed SQLite connection before use. */
+export function configureSQLiteRetryDatabase(db: RetryBudgetSQLiteDatabase, busyTimeoutMs = 5000): void {
+	if (!Number.isSafeInteger(busyTimeoutMs) || busyTimeoutMs < 0 || busyTimeoutMs > 2147483647) {
+		throw new Error('Invalid SQLite busy timeout')
+	}
+
+	db.exec(`PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = ${busyTimeoutMs}`)
+	const journal = db.prepare('PRAGMA journal_mode').get() as { journal_mode?: unknown } | undefined
+	const synchronous = db.prepare('PRAGMA synchronous').get() as { synchronous?: unknown } | undefined
+	const timeout = db.prepare('PRAGMA busy_timeout').get() as { timeout?: unknown } | undefined
+	if (journal?.journal_mode !== 'wal' || synchronous?.synchronous !== 2 || timeout?.timeout !== busyTimeoutMs) {
+		throw new Error('SQLite retry database requires WAL, synchronous FULL and the configured busy timeout')
+	}
+}
+
 /**
  * Create an atomic persistent counter store using an application-owned SQLite connection.
  * Do not close the connection while sockets use it. Counters are intentionally not expired.

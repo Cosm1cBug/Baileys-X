@@ -95,6 +95,15 @@ reference; token/identity derivation and reference storage are separate gates.
   work requires explicit operational handling rather than a refund. A network
   failure can be ambiguous and must not be interpreted as proof of non-delivery.
 
+The preferred SQLite deployment uses an application-owned `better-sqlite3`
+connection configured and verified for WAL, `synchronous=FULL`, and a busy
+timeout on each connection. The storage-facing work contract is driver-neutral;
+its callers must await either synchronous or asynchronous implementations. The
+same SQLite tests run against better-sqlite3 and, where available, node:sqlite,
+including separate-process writers. Native driver dependencies remain optional
+for consumers. The future socket path must go through a retry service rather than
+issuing database operations directly; that service is not yet implemented.
+
 The experimental SQLite adapter now atomically commits acceptance, token and a
 pending work reference, and serializes transitions across connections. It limits
 active pending/attempted work with a shared database policy. Pending records can

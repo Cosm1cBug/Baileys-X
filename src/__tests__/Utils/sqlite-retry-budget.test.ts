@@ -7,7 +7,12 @@ import { promisify } from 'node:util'
 import type { CacheStore } from '../../Types/Socket'
 import { RetryBudget, retryBudgetKey } from '../../Utils/retry-budget'
 import { makeLegacyRetryBudgetInitializer } from '../../Utils/retry-budget-migration'
-import { makeSQLiteRetryBudgetStore, type RetryBudgetSQLiteDatabase } from '../../Utils/sqlite-retry-budget'
+import type { RetryWorkStore } from '../../Utils/retry-work-state'
+import {
+	configureSQLiteRetryDatabase,
+	makeSQLiteRetryBudgetStore,
+	type RetryBudgetSQLiteDatabase
+} from '../../Utils/sqlite-retry-budget'
 
 type Database = RetryBudgetSQLiteDatabase & { close(): void }
 const DatabaseSync = (() => {
@@ -18,7 +23,7 @@ const DatabaseSync = (() => {
 		return undefined
 	}
 })()
-const describeSQLite = DatabaseSync ? describe : describe.skip
+const BetterSQLite = createRequire(import.meta.url)('better-sqlite3') as new (path: string) => Database
 const identity = { chat: 'chat@g.us', messageId: 'id', participant: 'peer', direction: 'outgoing' as const }
 
 function cache(values = new Map<string, unknown>()): CacheStore {
@@ -36,21 +41,39 @@ function cache(values = new Map<string, unknown>()): CacheStore {
 	}
 }
 
-describeSQLite('SQLite retry budgets', () => {
+describe.each([
+	{ name: 'better-sqlite3', constructor: BetterSQLite },
+	...(DatabaseSync ? [{ name: 'node:sqlite', constructor: DatabaseSync }] : [])
+])('SQLite retry budgets ($name)', ({ name, constructor: Driver }) => {
 	let dir: string
 	let first: Database
 	let second: Database
 	beforeEach(() => {
 		dir = mkdtempSync(join(tmpdir(), 'retry-budget-'))
-		first = new DatabaseSync!(join(dir, 'retry.db'))
-		second = new DatabaseSync!(join(dir, 'retry.db'))
-		first.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000')
-		second.exec('PRAGMA busy_timeout=5000')
+		first = new Driver(join(dir, 'retry.db'))
+		second = new Driver(join(dir, 'retry.db'))
+		configureSQLiteRetryDatabase(first)
+		configureSQLiteRetryDatabase(second)
 	})
 	afterEach(() => {
 		first.close()
 		second.close()
 		rmSync(dir, { recursive: true, force: true })
+	})
+
+	it('requires file-backed WAL with FULL durability and a valid busy timeout', () => {
+		const store: RetryWorkStore = makeSQLiteRetryBudgetStore(first)
+		expect(store).toBeDefined()
+		expect(first.prepare('PRAGMA journal_mode').get()).toEqual({ journal_mode: 'wal' })
+		expect(first.prepare('PRAGMA synchronous').get()).toEqual({ synchronous: 2 })
+		expect(second.prepare('PRAGMA synchronous').get()).toEqual({ synchronous: 2 })
+		expect(() => configureSQLiteRetryDatabase(first, -1)).toThrow('Invalid SQLite busy timeout')
+		const memory = new Driver(':memory:')
+		try {
+			expect(() => configureSQLiteRetryDatabase(memory)).toThrow('requires WAL')
+		} finally {
+			memory.close()
+		}
 	})
 
 	it('retains exhaustion across independent connections and cache replacements', async () => {
@@ -73,7 +96,11 @@ describeSQLite('SQLite retry budgets', () => {
 		const worker = join(process.cwd(), 'test/fixtures/sqlite-budget-worker.mjs')
 		const execute = promisify(execFile)
 		const results = await Promise.all(
-			Array.from({ length: 4 }, () => execute(process.execPath, ['--import', 'tsx', worker, join(dir, 'retry.db')]))
+			Array.from({ length: 4 }, () =>
+				execute(process.execPath, ['--import', 'tsx', worker, join(dir, 'retry.db')], {
+					env: { ...process.env, RETRY_SQLITE_DRIVER: name }
+				})
+			)
 		)
 		expect(results.map(result => Number(result.stdout.trim())).reduce((total, n) => total + n, 0)).toBe(20)
 	}, 30000)
@@ -125,7 +152,11 @@ describeSQLite('SQLite retry budgets', () => {
 		const worker = join(process.cwd(), 'test/fixtures/sqlite-replay-worker.mjs')
 		const execute = promisify(execFile)
 		const results = await Promise.all(
-			Array.from({ length: 4 }, () => execute(process.execPath, ['--import', 'tsx', worker, join(dir, 'retry.db')]))
+			Array.from({ length: 4 }, () =>
+				execute(process.execPath, ['--import', 'tsx', worker, join(dir, 'retry.db')], {
+					env: { ...process.env, RETRY_SQLITE_DRIVER: name }
+				})
+			)
 		)
 		expect(results.map(result => result.stdout.trim()).sort()).toEqual([
 			'accepted',
@@ -218,7 +249,9 @@ describeSQLite('SQLite retry budgets', () => {
 	it('rolls back an interrupted transaction across a process restart', async () => {
 		const store = makeSQLiteRetryBudgetStore(first)
 		const worker = join(process.cwd(), 'test/fixtures/sqlite-retry-crash-worker.mjs')
-		await promisify(execFile)(process.execPath, [worker, join(dir, 'retry.db')])
+		await promisify(execFile)(process.execPath, [worker, join(dir, 'retry.db')], {
+			env: { ...process.env, RETRY_SQLITE_DRIVER: name }
+		})
 		expect(store.get('crash-key')).toBeUndefined()
 		const restarted = makeSQLiteRetryBudgetStore(second)
 		expect(restarted.consumeOnce('crash-key', 3, 0, 'crash-token')).toEqual({ status: 'accepted', count: 1 })
@@ -374,7 +407,9 @@ describeSQLite('SQLite retry budgets', () => {
 		const run = (mode: string) =>
 			Promise.all(
 				Array.from({ length: 4 }, () =>
-					execute(process.execPath, ['--import', 'tsx', worker, join(dir, 'retry.db'), mode])
+					execute(process.execPath, ['--import', 'tsx', worker, join(dir, 'retry.db'), mode], {
+						env: { ...process.env, RETRY_SQLITE_DRIVER: name }
+					})
 				)
 			)
 		const accepted = await run('accept')
@@ -425,7 +460,9 @@ describeSQLite('SQLite retry budgets', () => {
 		const execute = promisify(execFile)
 		const crash = async (mode: string) => {
 			try {
-				await execute(process.execPath, ['--import', 'tsx', worker, join(dir, 'retry.db'), mode])
+				await execute(process.execPath, ['--import', 'tsx', worker, join(dir, 'retry.db'), mode], {
+					env: { ...process.env, RETRY_SQLITE_DRIVER: name }
+				})
 				throw new Error('Worker did not terminate')
 			} catch (error) {
 				expect((error as { signal?: string }).signal).toBe('SIGKILL')
