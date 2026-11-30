@@ -68,11 +68,8 @@ export function makeOfflineNodeProcessor(
 		}
 	}
 
-	const enqueue = (type: MessageType, node: BinaryNode) => {
-		nodes.push({ type, node })
-		updateBackpressure()
-
-		if (isProcessing) {
+	const resume = () => {
+		if (isProcessing || size() === 0 || !deps.isWsOpen()) {
 			return
 		}
 
@@ -118,8 +115,16 @@ export function makeOfflineNodeProcessor(
 		promise().catch(error => deps.onUnexpectedError(error, 'processing offline nodes'))
 	}
 
+	const enqueue = (type: MessageType, node: BinaryNode) => {
+		nodes.push({ type, node })
+		updateBackpressure()
+		resume()
+	}
+
 	return {
 		enqueue,
+		/** Restart draining retained nodes after intake reconnects, without waiting for another node. */
+		resume,
 		/** Number of nodes currently waiting to be processed. */
 		size,
 		/** Whether backpressure is currently engaged. */
