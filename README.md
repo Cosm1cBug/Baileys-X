@@ -1570,7 +1570,9 @@ await sock.sendMessage(jid, {
 
 Encrypted media downloads verify the complete ciphertext MAC, and verify plaintext and encrypted SHA-256 hashes when provided, before releasing any plaintext. This also applies to byte-range requests: the complete encrypted object is fetched and verified before the requested plaintext range is returned. The low-level `downloadEncryptedContent` requires a MAC key; verification failures are errors, not a fallback to unauthenticated data.
 
-Verification temporarily stores ciphertext in a private temporary directory. Storage is limited to 512 MiB per download and in aggregate per process; `maxVerifiedMediaBytes` can set a smaller per-download limit. `verifiedMediaTimeoutMs` can set a shorter body-verification and delivery timeout than the ten-minute maximum. The HTTP header timeout remains separate. Stream cancellation or an abort signal stops the operation and removes temporary files; callers should consume or destroy returned streams. These limits do not coordinate across processes, and abrupt process termination cannot run cleanup. Other unencrypted HTTP streaming paths are unaffected.
+Verification temporarily stores ciphertext in a private temporary directory. Storage is limited to 512 MiB per download and in aggregate per process; `maxVerifiedMediaBytes` can set a smaller per-download limit. `verifiedMediaTimeoutMs` can set a shorter body-verification and delivery timeout than the ten-minute maximum. The HTTP header timeout remains separate. Stream cancellation or an abort signal stops the operation and removes temporary files; callers should consume or destroy returned streams. These limits do not coordinate across processes, and abrupt process termination cannot run cleanup.
+
+HTTP media streams also have a ten-minute overall body-transfer deadline, including time spent waiting for a slow consumer; `options.bodyTimeoutMs` changes it (0 or `Infinity` disables this HTTP deadline). Encrypted downloads still have their separate mandatory verification deadline. The caller's abort signal remains active after response headers arrive.
 
 If you want to save the media you received
 ```ts
