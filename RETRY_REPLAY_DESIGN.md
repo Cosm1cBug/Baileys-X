@@ -182,7 +182,13 @@ pre-established opaque keys and tokens; it does not derive
 or validate protocol identity, migrate existing budgets, send messages, or fence
 owners. Its identifier-free synchronous observations count operations, including
 idempotent calls; errors include invalid transitions as well as storage failures.
-It never automatically reclaims attempted work. The future socket path must go
+The experimental `executePending` helper claims before invoking an application
+callback and records an explicitly returned outcome. A callback exception, an
+invalid result, a crash, or a failed outcome write leaves the item attempted;
+the helper never retries it automatically. The callback is responsible for
+reference validation, ownership and interpreting outcomes; this is not fencing or
+proof that a network effect occurred exactly once. It never automatically reclaims
+attempted work. The future socket path must go
 through a retry service rather than issuing database operations directly; no such
 socket integration is enabled.
 

@@ -22,6 +22,10 @@ export type RetryWorkObservation =
 	| { operation: 'inspect'; result: 'pending' | 'attempted' | 'empty' }
 	| { operation: 'error'; during: 'accept' | 'claim' | 'finish' | 'cancel' | 'inspect' }
 
+export type RetryExecutionResult =
+	| { status: 'already-claimed' }
+	| { status: 'completed'; outcome: 'succeeded' | 'failed' }
+
 export type RetryWorkServiceOptions = {
 	limit: number
 	maxActive: number
@@ -124,6 +128,27 @@ export class RetryWorkService {
 		const result = await this.run('claim', () => this.store.transitionWork(key, token, { type: 'claim', owner }))
 		this.observe({ operation: 'claim', result: result.sendPermit ? 'permitted' : 'duplicate' })
 		return result
+	}
+
+	/**
+	 * Claim and invoke exactly once per committed claim. A rejected callback,
+	 * invalid outcome, process crash, or failed outcome commit leaves the work
+	 * attempted: delivery is unknown and this method never automatically retries.
+	 * The caller must load/validate the durable reference and enforce socket and
+	 * session ownership; this wrapper does not fence an old worker.
+	 */
+	async executePending(
+		key: string,
+		token: string,
+		owner: string,
+		execute: () => Promise<'succeeded' | 'failed'>
+	): Promise<RetryExecutionResult> {
+		const claim = await this.claim(key, token, owner)
+		if (!claim.sendPermit) return { status: 'already-claimed' }
+		const outcome = await execute()
+		if (outcome !== 'succeeded' && outcome !== 'failed') throw new Error('Invalid retry execution outcome')
+		await this.finish(key, token, owner, outcome)
+		return { status: 'completed', outcome }
 	}
 
 	async finish(

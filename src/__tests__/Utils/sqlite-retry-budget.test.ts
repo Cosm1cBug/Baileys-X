@@ -564,6 +564,80 @@ describe.each([
 		expect(store.get('key')).toBe(1)
 	})
 
+	it('runs pending work only after a durable claim and leaves exceptions attempted', async () => {
+		const storeA = makeSQLiteRetryBudgetStore(first)
+		const storeB = makeSQLiteRetryBudgetStore(second)
+		const serviceA = new RetryWorkService(storeA, { limit: 3, maxActive: 5, maxRetained: 100 })
+		const serviceB = new RetryWorkService(storeB, { limit: 3, maxActive: 5, maxRetained: 100 })
+		const input = { key: 'run', token: 'one', workRef: 'ref', initial: 0 }
+		await serviceA.accept(input)
+		let invoked = 0
+		await expect(
+			serviceA.executePending('run', 'one', 'worker', async () => {
+				invoked++
+				expect(storeB.getWork('run', 'one')?.state).toEqual({ status: 'attempted', owner: 'worker' })
+				expect(
+					await serviceB.executePending('run', 'one', 'worker', async () => {
+						throw new Error('must not run')
+					})
+				).toEqual({ status: 'already-claimed' })
+				throw new Error('ambiguous send failure')
+			})
+		).rejects.toThrow('ambiguous send failure')
+		expect(invoked).toBe(1)
+		expect(storeB.getWork('run', 'one')?.state).toEqual({ status: 'attempted', owner: 'worker' })
+		expect(storeB.get('run')).toBe(1)
+		expect(
+			await serviceB.executePending('run', 'one', 'worker', async () => {
+				throw new Error('must not run')
+			})
+		).toEqual({ status: 'already-claimed' })
+	})
+
+	it('records explicit execution outcomes and never invokes a callback on a failed claim', async () => {
+		const store = makeSQLiteRetryBudgetStore(first)
+		const service = new RetryWorkService(store, { limit: 3, maxActive: 5, maxRetained: 100 })
+		await service.accept({ key: 'run', token: 'one', workRef: 'ref', initial: 0 })
+		first.exec("CREATE TRIGGER reject_claim BEFORE UPDATE ON retry_work BEGIN SELECT RAISE(ABORT, 'failure'); END")
+		let invoked = 0
+		const callback = async () => {
+			invoked++
+			return 'failed' as const
+		}
+
+		await expect(service.executePending('run', 'one', 'worker', callback)).rejects.toThrow('failure')
+		expect(invoked).toBe(0)
+		expect(store.getWork('run', 'one')?.state).toEqual({ status: 'pending' })
+		first.exec('DROP TRIGGER reject_claim')
+		expect(await service.executePending('run', 'one', 'worker', callback)).toEqual({
+			status: 'completed',
+			outcome: 'failed'
+		})
+		expect(invoked).toBe(1)
+		expect(store.getWork('run', 'one')?.state).toEqual({ status: 'failed', owner: 'worker' })
+		expect(store.get('run')).toBe(1)
+	})
+
+	it('keeps attempted state if outcome commit fails after execution', async () => {
+		const store = makeSQLiteRetryBudgetStore(first)
+		const service = new RetryWorkService(store, { limit: 3, maxActive: 5, maxRetained: 100 })
+		await service.accept({ key: 'run', token: 'one', workRef: 'ref', initial: 0 })
+		let invoked = 0
+		await expect(
+			service.executePending('run', 'one', 'worker', async () => {
+				invoked++
+				first.exec(
+					"CREATE TRIGGER reject_outcome BEFORE UPDATE ON retry_work BEGIN SELECT RAISE(ABORT, 'failure'); END"
+				)
+				return 'succeeded'
+			})
+		).rejects.toThrow('failure')
+		first.exec('DROP TRIGGER reject_outcome')
+		expect(store.getWork('run', 'one')?.state).toEqual({ status: 'attempted', owner: 'worker' })
+		expect(store.get('run')).toBe(1)
+		expect(invoked).toBe(1)
+	})
+
 	it('reports ambiguous repeats without new work before and after claim, failure, and restart', async () => {
 		const events: string[] = []
 		const options = {
