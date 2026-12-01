@@ -40,6 +40,15 @@ gates below are met and the end-to-end regression suite passes.
   and historical state is migrated or fenced; none of these are established for
   socket use. Existing work records without a strategy marker and nonzero prior
   counters without work history fail closed and require explicit migration.
+- As an experimental migration safety primitive, `quarantineKeys` atomically and
+  idempotently blocks current-adapter budget operations, acceptance, and work
+  transitions for a supplied bounded list of exact keys without altering counts
+  or records. Callers must discover all aliases themselves. It is permanent in
+  this adapter and does not implement migration, alias resolution, or release.
+  It is not a fence: old binaries and direct SQL can ignore it, and it cannot
+  revoke a permit already returned to a worker. Stop/fence all such writers and
+  in-flight sends before relying on it. Diagnostic reads may still expose records;
+  do not send based on them. Loss or deletion of quarantine evidence is undetectable.
 - Define a protocol-supported replay horizon before any token pruning. Retain
   enough durable evidence that cleanup cannot reopen a consumed budget. Enforce
   both per-key and aggregate retry limits and bound token storage and queues.

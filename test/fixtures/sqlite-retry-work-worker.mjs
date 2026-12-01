@@ -6,6 +6,9 @@ db.exec('PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000')
 const store = makeSQLiteRetryBudgetStore(db)
 if (process.argv[3] === 'accept') {
 	console.log(store.acceptWork('shared-work', 3, 0, 'attempt', 'reference', 4, 100).status)
+} else if (process.argv[3] === 'quarantine') {
+	store.quarantineKeys(['shared-work'])
+	console.log('quarantined')
 } else if (process.argv[3] === 'accept-conservative') {
 	console.log(store.acceptWork('conservative', 5, 0, 'retry-conservative-v1', 'reference', 10, 100, 'conservative').status)
 } else if (process.argv[3] === 'accept-identified-race') {

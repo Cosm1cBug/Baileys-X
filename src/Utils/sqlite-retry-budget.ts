@@ -9,6 +9,8 @@ import {
 
 export type SQLiteRetryWork = { key: string; token: string; workRef: string; state: RetryWorkState }
 export type SQLiteRetryWorkStore = RetryBudgetReplayStore & {
+	/** Permanently block current adapter mutations for these exact keys; not a writer fence. */
+	quarantineKeys(keys: string[]): void
 	acceptWork(
 		key: string,
 		limit: number,
@@ -76,6 +78,7 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): SQLit
 		budget_key TEXT PRIMARY KEY,
 		recorded INTEGER NOT NULL CHECK (typeof(recorded) = 'integer' AND recorded >= 0)
 	);
+	CREATE TABLE IF NOT EXISTS retry_budget_quarantine (budget_key TEXT PRIMARY KEY);
 	CREATE TABLE IF NOT EXISTS retry_work_mode (budget_key TEXT PRIMARY KEY);
 	CREATE TABLE IF NOT EXISTS retry_work_strategy (
 		budget_key TEXT PRIMARY KEY,
@@ -94,6 +97,8 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): SQLit
 		name TEXT PRIMARY KEY,
 		value INTEGER NOT NULL CHECK (typeof(value) = 'integer' AND value > 0)
 	)`)
+	const selectQuarantine = db.prepare('SELECT 1 AS present FROM retry_budget_quarantine WHERE budget_key = ?')
+	const insertQuarantine = db.prepare('INSERT OR IGNORE INTO retry_budget_quarantine (budget_key) VALUES (?)')
 	const select = db.prepare('SELECT attempts FROM retry_budget WHERE budget_key = ?')
 	const insert = db.prepare('INSERT INTO retry_budget (budget_key, attempts) VALUES (?, ?)')
 	const update = db.prepare('UPDATE retry_budget SET attempts = ? WHERE budget_key = ?')
@@ -170,6 +175,7 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): SQLit
 
 	// Must be called inside the same write transaction that initializes or changes the budget.
 	const validateEvidence = (key: string, count: number | undefined) => {
+		if (selectQuarantine.get(key)) throw new Error('Retry budget is quarantined')
 		const row = countAttempts.get(key) as { total?: unknown } | undefined
 		const total = row?.total
 		if (typeof total !== 'number' || !Number.isSafeInteger(total) || total < 0) {
@@ -259,6 +265,28 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): SQLit
 	}
 
 	return {
+		quarantineKeys(keys) {
+			if (
+				!Array.isArray(keys) ||
+				keys.length < 1 ||
+				keys.length > 64 ||
+				keys.some(key => typeof key !== 'string' || !key || Buffer.byteLength(key) > 4096)
+			) {
+				throw new Error('Invalid retry quarantine keys')
+			}
+
+			db.exec('BEGIN IMMEDIATE')
+			try {
+				for (const key of keys) insertQuarantine.run(key)
+				db.exec('COMMIT')
+			} catch (error) {
+				try {
+					db.exec('ROLLBACK')
+				} catch {}
+
+				throw error
+			}
+		},
 		get: read,
 		getWork(key, token) {
 			return decodeWork(selectWork.get(key, token))

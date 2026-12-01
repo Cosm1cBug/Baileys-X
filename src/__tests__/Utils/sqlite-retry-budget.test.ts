@@ -487,6 +487,59 @@ describe.each([
 		expect(makeSQLiteRetryBudgetStore(second).get('conservative')).toBe(1)
 	}, 30000)
 
+	it('atomically quarantines known aliases without changing their history', () => {
+		const a = makeSQLiteRetryBudgetStore(first)
+		const b = makeSQLiteRetryBudgetStore(second)
+		expect(a.apply('pn-key', 5, 2, false)).toEqual({ accepted: true, count: 2 })
+		expect(a.acceptWork('lid-key', 5, 0, CONSERVATIVE_RETRY_TOKEN, 'ref', 5, 100, 'conservative')).toEqual({
+			status: 'accepted',
+			count: 1
+		})
+		a.quarantineKeys(['pn-key', 'lid-key', 'not-yet-created'])
+		b.quarantineKeys(['lid-key', 'pn-key'])
+		for (const key of ['pn-key', 'lid-key', 'not-yet-created']) {
+			expect(() => b.apply(key, 5, 0, true)).toThrow('quarantined')
+			expect(() => b.consumeOnce(key, 5, 0, 'token')).toThrow('quarantined')
+			expect(() => b.acceptWork(key, 5, 0, CONSERVATIVE_RETRY_TOKEN, 'ref', 5, 100, 'conservative')).toThrow(
+				'quarantined'
+			)
+		}
+
+		expect(() => b.transitionWork('lid-key', CONSERVATIVE_RETRY_TOKEN, { type: 'claim', owner: 'owner' })).toThrow(
+			'quarantined'
+		)
+		expect(b.get('pn-key')).toBe(2)
+		expect(b.get('lid-key')).toBe(1)
+		expect(b.get('not-yet-created')).toBeUndefined()
+	})
+
+	it('persists quarantine across a worker process and adapter restart', async () => {
+		makeSQLiteRetryBudgetStore(first)
+		const worker = join(process.cwd(), 'test/fixtures/sqlite-retry-work-worker.mjs')
+		const result = await promisify(execFile)(
+			process.execPath,
+			['--import', 'tsx', worker, join(dir, 'retry.db'), 'quarantine'],
+			{ env: { ...process.env, RETRY_SQLITE_DRIVER: name } }
+		)
+		expect(result.stdout.trim()).toBe('quarantined')
+		const restarted = makeSQLiteRetryBudgetStore(second)
+		expect(() => restarted.acceptWork('shared-work', 3, 0, 'attempt', 'reference', 4, 100)).toThrow('quarantined')
+		expect(restarted.get('shared-work')).toBeUndefined()
+	}, 30000)
+
+	it('rolls back a failed quarantine batch and rejects invalid batches', () => {
+		const store = makeSQLiteRetryBudgetStore(first)
+		first.exec(
+			"CREATE TRIGGER reject_quarantine BEFORE INSERT ON retry_budget_quarantine WHEN NEW.budget_key = 'second' BEGIN SELECT RAISE(ABORT, 'failure'); END"
+		)
+		expect(() => store.quarantineKeys(['first', 'second'])).toThrow()
+		first.exec('DROP TRIGGER reject_quarantine')
+		expect(store.apply('first', 5, 0, true)).toEqual({ accepted: true, count: 1 })
+		for (const keys of [[], [''], Array.from({ length: 65 }, (_, i) => String(i)), ['x'.repeat(4097)]]) {
+			expect(() => store.quarantineKeys(keys)).toThrow('Invalid retry quarantine keys')
+		}
+	})
+
 	it('does not assume historical charged attempts were absent from the conservative ledger', () => {
 		const store = makeSQLiteRetryBudgetStore(first)
 		expect(store.apply('existing', 5, 1, false)).toEqual({ accepted: true, count: 1 })
