@@ -9,6 +9,7 @@ import { RetryBudget, retryBudgetKey } from '../../Utils/retry-budget'
 import { makeLegacyRetryBudgetInitializer } from '../../Utils/retry-budget-migration'
 import { RetryWorkService } from '../../Utils/retry-work-service'
 import { CONSERVATIVE_RETRY_TOKEN, type RetryWorkStore } from '../../Utils/retry-work-state'
+import { makeSQLiteRetryAliasEvidence } from '../../Utils/sqlite-retry-alias-evidence'
 import {
 	configureSQLiteRetryDatabase,
 	makeSQLiteRetryBudgetStore,
@@ -60,6 +61,50 @@ describe.each([
 		first.close()
 		second.close()
 		rmSync(dir, { recursive: true, force: true })
+	})
+
+	it('pins alias evidence across connections without allowing remapping or unbounded growth', () => {
+		const firstRegistry = makeSQLiteRetryAliasEvidence(first, 1)
+		const secondRegistry = makeSQLiteRetryAliasEvidence(second, 1)
+		const pair = { pn: '111@s.whatsapp.net', lid: '999@lid' }
+		expect(firstRegistry.pin(pair)).toBe('pinned')
+		expect(secondRegistry.pin(pair)).toBe('existing')
+		expect(() => secondRegistry.pin({ ...pair, lid: '888@lid' })).toThrow('Conflicting')
+		expect(() => secondRegistry.pin({ ...pair, pn: '222@s.whatsapp.net' })).toThrow('Conflicting')
+		expect(secondRegistry.pin({ pn: '222@s.whatsapp.net', lid: '888@lid' })).toBe('full')
+		expect(() => makeSQLiteRetryAliasEvidence(second, 2).pin(pair)).toThrow('capacity mismatch')
+		expect(() => firstRegistry.pin({ pn: '111:2@s.whatsapp.net', lid: '999@lid' })).toThrow()
+		expect(makeSQLiteRetryAliasEvidence(second, 1).pin(pair)).toBe('existing')
+	})
+
+	it('serializes conflicting alias evidence across processes', async () => {
+		makeSQLiteRetryBudgetStore(first)
+		const worker = join(process.cwd(), 'test/fixtures/sqlite-retry-work-worker.mjs')
+		const run = promisify(execFile)
+		const results = await Promise.allSettled(
+			['999', '888'].map(lid =>
+				run(process.execPath, ['--import', 'tsx', worker, join(dir, 'retry.db'), 'pin-alias', lid], {
+					env: { ...process.env, RETRY_SQLITE_DRIVER: name }
+				})
+			)
+		)
+		expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(1)
+		const rejected = results.find(result => result.status === 'rejected') as PromiseRejectedResult
+		expect(String(rejected.reason.stderr)).toContain('Conflicting retry alias evidence')
+		const total = first.prepare('SELECT COUNT(*) AS total FROM retry_alias_evidence').get() as { total: number }
+		expect(total.total).toBe(1)
+	}, 30000)
+
+	it('rolls back failed alias pinning and preserves existing evidence', () => {
+		const registry = makeSQLiteRetryAliasEvidence(first, 2)
+		first.exec(
+			"CREATE TRIGGER fail_alias BEFORE INSERT ON retry_alias_evidence BEGIN SELECT RAISE(ABORT, 'failure'); END"
+		)
+		const pair = { pn: '111@s.whatsapp.net', lid: '999@lid' }
+		expect(() => registry.pin(pair)).toThrow('failure')
+		first.exec('DROP TRIGGER fail_alias')
+		expect(registry.pin(pair)).toBe('pinned')
+		expect(registry.pin(pair)).toBe('existing')
 	})
 
 	it('requires file-backed WAL with FULL durability and a valid busy timeout', () => {

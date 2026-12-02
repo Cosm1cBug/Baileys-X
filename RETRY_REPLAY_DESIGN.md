@@ -136,8 +136,13 @@ from explicit zero and rejects malformed, unpaired or cross-domain inputs. This
 is conservative candidate formatting, not proof of protocol equivalence: if
 absent device and explicit zero are the same protocol device, this formatting
 would split a budget, so their meaning must be resolved before use. The pair is
-neither authenticated nor pinned, alias changes are not reconciled, and the
-utility is not used in socket processing. Persisting such candidates without an
+not authenticated, alias changes are not reconciled, and the utility is not
+used in socket processing. An experimental SQLite evidence registry can pin
+caller-supplied user-level pairs with a shared row limit and reject conflicting
+PN or LID pairs atomically. It is independent of work acceptance and has no
+resolver, migration, deletion detection, release or old-writer fence. It does not
+validate provenance or establish that a pair remains valid. Do not treat a pin
+as authorization to accept or send retry work. Persisting such candidates without an
 atomic alias authority and migration would still create separate budgets.
 
 A raw `count`-based token and the correct alias merge are therefore **candidates

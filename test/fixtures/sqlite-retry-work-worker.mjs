@@ -1,10 +1,13 @@
 import { openRetryTestDatabase } from './sqlite-test-driver.mjs'
 import { makeSQLiteRetryBudgetStore } from '../../src/Utils/sqlite-retry-budget.ts'
+import { makeSQLiteRetryAliasEvidence } from '../../src/Utils/sqlite-retry-alias-evidence.ts'
 
 const db = await openRetryTestDatabase(process.argv[2])
 db.exec('PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000')
 const store = makeSQLiteRetryBudgetStore(db)
-if (process.argv[3] === 'accept') {
+if (process.argv[3] === 'pin-alias') {
+	console.log(makeSQLiteRetryAliasEvidence(db, 5).pin({ pn: '111@s.whatsapp.net', lid: `${process.argv[4]}@lid` }))
+} else if (process.argv[3] === 'accept') {
 	console.log(store.acceptWork('shared-work', 3, 0, 'attempt', 'reference', 4, 100).status)
 } else if (process.argv[3] === 'quarantine') {
 	store.quarantineKeys(['shared-work'])
