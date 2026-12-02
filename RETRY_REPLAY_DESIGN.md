@@ -129,6 +129,17 @@ is not suitable for device-specific retry identities.
   automatically accepting a guessed token risks either duplicate sends or
   suppressing a legitimate retry.
 
+An isolated `retryAliasCandidate` utility can strictly validate an externally
+supplied user-level PN/LID pair and preserve an input's device and hosted domain
+while producing a PN-form candidate. It intentionally distinguishes absent device
+from explicit zero and rejects malformed, unpaired or cross-domain inputs. This
+is conservative candidate formatting, not proof of protocol equivalence: if
+absent device and explicit zero are the same protocol device, this formatting
+would split a budget, so their meaning must be resolved before use. The pair is
+neither authenticated nor pinned, alias changes are not reconciled, and the
+utility is not used in socket processing. Persisting such candidates without an
+atomic alias authority and migration would still create separate budgets.
+
 A raw `count`-based token and the correct alias merge are therefore **candidates
 for investigation, not approved wire semantics**. No protocol identity is
 implemented by the experimental service. Do not infer a safe expiry period from
