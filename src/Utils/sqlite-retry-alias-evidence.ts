@@ -1,4 +1,4 @@
-import { retryAliasCandidate, type RetryAliasPair } from './retry-alias-candidate'
+import { retryAliasCandidate, type RetryAliasPair, retryAliasUserJid } from './retry-alias-candidate'
 import type { RetryBudgetSQLiteDatabase } from './sqlite-retry-budget'
 
 /**
@@ -43,6 +43,77 @@ export function makeSQLiteRetryAliasEvidence(db: RetryBudgetSQLiteDatabase, maxP
 	const blockState = db.prepare("UPDATE retry_alias_evidence_state SET blocked = 1 WHERE name = 'registry'")
 
 	return {
+		/**
+		 * Isolated candidate key only. Does not authorize admission: old aliases must
+		 * be migrated/fenced, and registry health can change after this snapshot.
+		 * Group chats and paired user JIDs are supported; other domains fail closed.
+		 */
+		canonicalKey(identity: {
+			chat: string
+			messageId: string
+			participant: string
+			direction: 'incoming' | 'outgoing'
+		}): string {
+			if (
+				!identity ||
+				typeof identity.messageId !== 'string' ||
+				!identity.messageId ||
+				Buffer.byteLength(identity.messageId) > 512 ||
+				(identity.direction !== 'incoming' && identity.direction !== 'outgoing') ||
+				typeof identity.chat !== 'string' ||
+				typeof identity.participant !== 'string'
+			)
+				throw new Error('Invalid retry canonical identity')
+			db.exec('BEGIN')
+			try {
+				const total = (count.get() as { total?: unknown } | undefined)?.total
+				const integrity = readIntegrity.get() as { recorded?: unknown } | undefined
+				const state = readState.get() as { blocked?: unknown } | undefined
+				const policy = readPolicy.get() as { value?: unknown } | undefined
+				if (
+					typeof total !== 'number' ||
+					!Number.isSafeInteger(total) ||
+					total < 0 ||
+					integrity?.recorded !== total ||
+					policy?.value !== maxPairs ||
+					state?.blocked !== 0
+				) {
+					throw new Error('Retry alias registry unavailable or inconsistent')
+				}
+
+				const resolve = (jid: string): string => {
+					const base = retryAliasUserJid(jid)
+					const row = (getPn.get(base) ?? getLid.get(base)) as RetryAliasPair | undefined
+					if (!row || typeof row.pn !== 'string' || typeof row.lid !== 'string')
+						throw new Error('Retry alias mapping missing')
+					const reverse = getLid.get(row.lid) as RetryAliasPair | undefined
+					const forward = getPn.get(row.pn) as RetryAliasPair | undefined
+					if (forward?.lid !== row.lid || forward.pn !== row.pn || reverse?.pn !== row.pn || reverse.lid !== row.lid) {
+						throw new Error('Contradictory retry alias mapping')
+					}
+
+					// Coalesce explicit primary device zero with an omitted device. This
+					// errs on the side of blocking requests rather than splitting budgets.
+					return retryAliasCandidate(jid, row).replace(/:0@/, '@')
+				}
+
+				const chat =
+					/^\d+(?:-\d+)?@g\.us$/.test(identity.chat) && Buffer.byteLength(identity.chat) <= 256
+						? identity.chat
+						: resolve(identity.chat)
+				const participant = resolve(identity.participant)
+				const key = `retry:canonical:v1:${Buffer.from(JSON.stringify([identity.direction, chat, identity.messageId, participant])).toString('base64url')}`
+				if (Buffer.byteLength(key) > 4096) throw new Error('Retry canonical identity too large')
+				db.exec('COMMIT')
+				return key
+			} catch (error) {
+				try {
+					db.exec('ROLLBACK')
+				} catch {}
+
+				throw error
+			}
+		},
 		/** Caller must validate the provenance and lifetime of the supplied mapping. */
 		pin(pair: RetryAliasPair): 'pinned' | 'existing' | 'full' {
 			if (!pair || typeof pair !== 'object') throw new Error('Retry alias evidence required')

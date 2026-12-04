@@ -63,6 +63,67 @@ describe.each([
 		rmSync(dir, { recursive: true, force: true })
 	})
 
+	it('derives a canonical candidate from pinned chat and participant aliases in one snapshot', () => {
+		const registry = makeSQLiteRetryAliasEvidence(first, 5)
+		registry.pin({ pn: '111@s.whatsapp.net', lid: '999@lid' })
+		registry.pin({ pn: '222@s.whatsapp.net', lid: '888@lid' })
+		const base = {
+			chat: '111@s.whatsapp.net',
+			participant: '222:2@s.whatsapp.net',
+			messageId: 'id',
+			direction: 'outgoing' as const
+		}
+		const key = registry.canonicalKey(base)
+		expect(registry.canonicalKey({ ...base, chat: '999@lid', participant: '888:2@lid' })).toBe(key)
+		expect(registry.canonicalKey({ ...base, chat: '999:0@lid' })).toBe(key)
+		expect(registry.canonicalKey({ ...base, participant: '888:3@lid' })).not.toBe(key)
+		expect(registry.canonicalKey({ ...base, direction: 'incoming' })).not.toBe(key)
+		expect(registry.canonicalKey({ ...base, messageId: 'other' })).not.toBe(key)
+		expect(registry.canonicalKey({ ...base, chat: '123-456@g.us' })).not.toBe(key)
+		expect(() => registry.canonicalKey({ ...base, participant: '777@lid' })).toThrow('mapping missing')
+		expect(() => registry.canonicalKey({ ...base, chat: 'unknown@g.us' })).toThrow()
+		expect(() => registry.canonicalKey({ ...base, participant: '888:2:3@lid' })).toThrow()
+	})
+
+	it('preserves hosted domains and primary device equivalence in canonical candidates', () => {
+		const registry = makeSQLiteRetryAliasEvidence(first, 5)
+		registry.pin({ pn: '111@s.whatsapp.net', lid: '999@lid' })
+		registry.pin({ pn: '111@hosted', lid: '999@hosted.lid' })
+		const identity = {
+			chat: '123@g.us',
+			participant: '111@s.whatsapp.net',
+			messageId: 'id',
+			direction: 'incoming' as const
+		}
+		const ordinary = registry.canonicalKey(identity)
+		expect(registry.canonicalKey({ ...identity, participant: '999:0@lid' })).toBe(ordinary)
+		expect(registry.canonicalKey({ ...identity, participant: '999:99@hosted.lid' })).not.toBe(ordinary)
+		expect(registry.canonicalKey({ ...identity, participant: '999:99@hosted.lid' })).toBe(
+			registry.canonicalKey({ ...identity, participant: '111:99@hosted' })
+		)
+	})
+
+	it('refuses canonical candidates after a conflict or deleted evidence', () => {
+		const registry = makeSQLiteRetryAliasEvidence(first, 5)
+		const pair = { pn: '111@s.whatsapp.net', lid: '999@lid' }
+		const identity = { chat: '123@g.us', participant: pair.lid, messageId: 'id', direction: 'incoming' as const }
+		expect(() => registry.canonicalKey(identity)).toThrow('unavailable')
+		registry.pin(pair)
+		expect(registry.canonicalKey(identity)).toMatch(/^retry:canonical:v1:/)
+		expect(() => registry.pin({ ...pair, lid: '888@lid' })).toThrow('Conflicting')
+		expect(() => makeSQLiteRetryAliasEvidence(second, 5).canonicalKey(identity)).toThrow('unavailable')
+	})
+
+	it('refuses canonical candidates when retained alias evidence is removed', () => {
+		const registry = makeSQLiteRetryAliasEvidence(first, 5)
+		const pair = { pn: '111@s.whatsapp.net', lid: '999@lid' }
+		registry.pin(pair)
+		first.prepare('DELETE FROM retry_alias_evidence WHERE pn = ?').run(pair.pn)
+		expect(() =>
+			registry.canonicalKey({ chat: '123@g.us', participant: pair.lid, messageId: 'id', direction: 'incoming' })
+		).toThrow('inconsistent')
+	})
+
 	it('pins alias evidence across connections without allowing remapping or unbounded growth', () => {
 		const firstRegistry = makeSQLiteRetryAliasEvidence(first, 1)
 		const secondRegistry = makeSQLiteRetryAliasEvidence(second, 1)

@@ -17,6 +17,12 @@ function parseUser(jid: string): ParsedUser {
 	return { user, device, server: match[3]! }
 }
 
+/** Strictly parse a user JID and return its user-level form. */
+export function retryAliasUserJid(jid: string): string {
+	const parsed = parseUser(jid)
+	return `${parsed.user}@${parsed.server}`
+}
+
 /**
  * Produce a PN-form candidate from a supplied user-level PN/LID pair. Input
  * device is preserved exactly, including absent versus explicit zero. Hosted

@@ -143,8 +143,17 @@ PN or LID pairs atomically. A conflicting pair permanently blocks the entire
 registry, including unrelated pins, until a future explicit reconciliation
 procedure; this is an availability trade-off and does not revoke previously
 returned results. Missing registry state fails closed, including databases from
-prior versions of this experimental registry, which need an explicit migration. It is independent of work acceptance and has no
-resolver, migration, release or old-writer fence. A transactional count seal
+prior versions of this experimental registry, which need an explicit migration.
+Its experimental `canonicalKey` resolves chat and participant using a single
+registry snapshot, supports numeric user JIDs and numeric group JIDs, and
+rejects unknown domains and missing mappings. It folds explicit `:0` into absent
+primary device; the local `jidEncode` omits device zero and reverse mapping can
+emit it, but this is a conservative policy that may over-block if those forms
+have a different meaning in a context. Other devices and hosted domains stay
+separate. The output is only a candidate: raw direct-chat device variants may
+still represent the same chat, mappings are not authenticated, and state can
+change after the snapshot. Canonicalization is independent of work acceptance,
+and is not integrated with migration, release or old-writer fencing. A transactional count seal
 now detects missing pair rows and a missing integrity marker when other evidence
 survives; pre-seal registry records fail closed pending explicit migration.
 Equal-count substitutions, coordinated corruption, and loss of all evidence are
