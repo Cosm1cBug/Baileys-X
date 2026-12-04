@@ -47,6 +47,8 @@ export function makeSQLiteRetryAliasEvidence(db: RetryBudgetSQLiteDatabase, maxP
 		 * Isolated candidate key only. Does not authorize admission: old aliases must
 		 * be migrated/fenced, and registry health can change after this snapshot.
 		 * Group chats and paired user JIDs are supported; other domains fail closed.
+		 * Direct chat devices collapse to the user; participant devices remain
+		 * distinct. This conservative policy can over-block and is not wire proof.
 		 */
 		canonicalKey(identity: {
 			chat: string
@@ -100,7 +102,7 @@ export function makeSQLiteRetryAliasEvidence(db: RetryBudgetSQLiteDatabase, maxP
 				const chat =
 					/^\d+(?:-\d+)?@g\.us$/.test(identity.chat) && Buffer.byteLength(identity.chat) <= 256
 						? identity.chat
-						: resolve(identity.chat)
+						: retryAliasUserJid(resolve(identity.chat))
 				const participant = resolve(identity.participant)
 				const key = `retry:canonical:v1:${Buffer.from(JSON.stringify([identity.direction, chat, identity.messageId, participant])).toString('base64url')}`
 				if (Buffer.byteLength(key) > 4096) throw new Error('Retry canonical identity too large')

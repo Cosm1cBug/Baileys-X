@@ -149,11 +149,18 @@ registry snapshot, supports numeric user JIDs and numeric group JIDs, and
 rejects unknown domains and missing mappings. It folds explicit `:0` into absent
 primary device; the local `jidEncode` omits device zero and reverse mapping can
 emit it, but this is a conservative policy that may over-block if those forms
-have a different meaning in a context. Other devices and hosted domains stay
-separate. The output is only a candidate: raw direct-chat device variants may
-still represent the same chat, mappings are not authenticated, and state can
-change after the snapshot. Canonicalization is independent of work acceptance,
-and is not integrated with migration, release or old-writer fencing. A transactional count seal
+have a different meaning in a context. Direct-chat device variants are folded
+into their user-level chat identity, while the explicit participant retains its
+nonzero device and hosted domain. This deliberately errs toward suppressing
+retries rather than splitting chat budgets and may over-block if a device-scoped
+chat has distinct semantics. The output is only a candidate: mappings are not
+authenticated, and state can change after the snapshot. For the canonical key
+prefix, the current SQLite work adapter rechecks registry health in the same
+transaction as acceptance and transitions, so a previously observed conflict or
+missing evidence blocks those operations. It does not rederive or authenticate
+the key, reconcile legacy aliases, revoke already-issued permits, or constrain
+older writers. Canonicalization is not integrated with migration, release or
+old-writer fencing. A transactional count seal
 now detects missing pair rows and a missing integrity marker when other evidence
 survives; pre-seal registry records fail closed pending explicit migration.
 Equal-count substitutions, coordinated corruption, and loss of all evidence are

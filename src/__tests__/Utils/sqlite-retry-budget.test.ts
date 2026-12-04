@@ -76,6 +76,9 @@ describe.each([
 		const key = registry.canonicalKey(base)
 		expect(registry.canonicalKey({ ...base, chat: '999@lid', participant: '888:2@lid' })).toBe(key)
 		expect(registry.canonicalKey({ ...base, chat: '999:0@lid' })).toBe(key)
+		expect(registry.canonicalKey({ ...base, chat: '999:2@lid' })).toBe(key)
+		expect(registry.canonicalKey({ ...base, chat: '111:99@s.whatsapp.net' })).toBe(key)
+		expect(registry.canonicalKey({ ...base, chat: '999:2@lid', participant: '888:3@lid' })).not.toBe(key)
 		expect(registry.canonicalKey({ ...base, participant: '888:3@lid' })).not.toBe(key)
 		expect(registry.canonicalKey({ ...base, direction: 'incoming' })).not.toBe(key)
 		expect(registry.canonicalKey({ ...base, messageId: 'other' })).not.toBe(key)
@@ -83,6 +86,45 @@ describe.each([
 		expect(() => registry.canonicalKey({ ...base, participant: '777@lid' })).toThrow('mapping missing')
 		expect(() => registry.canonicalKey({ ...base, chat: 'unknown@g.us' })).toThrow()
 		expect(() => registry.canonicalKey({ ...base, participant: '888:2:3@lid' })).toThrow()
+	})
+
+	it('rechecks registry health atomically during canonical acceptance and claim', () => {
+		const registry = makeSQLiteRetryAliasEvidence(first, 5)
+		const pair = { pn: '111@s.whatsapp.net', lid: '999@lid' }
+		registry.pin(pair)
+		const key = registry.canonicalKey({
+			chat: '123@g.us',
+			participant: pair.lid,
+			messageId: 'id',
+			direction: 'outgoing'
+		})
+		const otherKey = registry.canonicalKey({
+			chat: '123@g.us',
+			participant: pair.lid,
+			messageId: 'other',
+			direction: 'outgoing'
+		})
+		const store = makeSQLiteRetryBudgetStore(first)
+		expect(store.acceptWork(key, 5, 0, CONSERVATIVE_RETRY_TOKEN, 'ref', 5, 100, 'conservative')).toEqual({
+			status: 'accepted',
+			count: 1
+		})
+		expect(() => makeSQLiteRetryAliasEvidence(second, 5).pin({ ...pair, lid: '888@lid' })).toThrow('Conflicting')
+		expect(() => store.acceptWork(otherKey, 5, 0, CONSERVATIVE_RETRY_TOKEN, 'ref', 5, 100, 'conservative')).toThrow(
+			'registry unavailable'
+		)
+		expect(() => store.transitionWork(key, CONSERVATIVE_RETRY_TOKEN, { type: 'claim', owner: 'owner' })).toThrow(
+			'registry unavailable'
+		)
+		expect(store.get(otherKey)).toBeUndefined()
+		expect(store.get(key)).toBe(1)
+	})
+
+	it('rejects canonical work when the alias registry is absent', () => {
+		const store = makeSQLiteRetryBudgetStore(first)
+		expect(() =>
+			store.acceptWork('retry:canonical:v1:test', 5, 0, CONSERVATIVE_RETRY_TOKEN, 'ref', 5, 100, 'conservative')
+		).toThrow('registry unavailable')
 	})
 
 	it('preserves hosted domains and primary device equivalence in canonical candidates', () => {

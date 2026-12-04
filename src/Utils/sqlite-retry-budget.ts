@@ -176,6 +176,49 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): SQLit
 	// Must be called inside the same write transaction that initializes or changes the budget.
 	const validateEvidence = (key: string, count: number | undefined) => {
 		if (selectQuarantine.get(key)) throw new Error('Retry budget is quarantined')
+		if (key.startsWith('retry:canonical:v1:')) {
+			// Must be read in this same transaction as the work operation. A key
+			// derived earlier cannot authorize work after the registry is blocked.
+			const tables = db
+				.prepare(
+					"SELECT COUNT(*) AS total FROM sqlite_master WHERE type = 'table' AND name IN ('retry_alias_evidence', 'retry_alias_evidence_integrity', 'retry_alias_evidence_policy', 'retry_alias_evidence_state')"
+				)
+				.get() as { total?: unknown } | undefined
+			if (tables?.total !== 4) throw new Error('Retry alias registry unavailable or inconsistent')
+			const total = (
+				db.prepare('SELECT COUNT(*) AS total FROM retry_alias_evidence').get() as { total?: unknown } | undefined
+			)?.total
+			const recorded = (
+				db.prepare("SELECT recorded FROM retry_alias_evidence_integrity WHERE name = 'pairs'").get() as
+					| { recorded?: unknown }
+					| undefined
+			)?.recorded
+			const blocked = (
+				db.prepare("SELECT blocked FROM retry_alias_evidence_state WHERE name = 'registry'").get() as
+					| { blocked?: unknown }
+					| undefined
+			)?.blocked
+			const capacity = (
+				db.prepare("SELECT value FROM retry_alias_evidence_policy WHERE name = 'max_pairs'").get() as
+					| { value?: unknown }
+					| undefined
+			)?.value
+			if (
+				typeof total !== 'number' ||
+				!Number.isSafeInteger(total) ||
+				total < 0 ||
+				recorded !== total ||
+				blocked !== 0 ||
+				typeof capacity !== 'number' ||
+				!Number.isSafeInteger(capacity) ||
+				capacity < 1 ||
+				capacity > 100000000 ||
+				total > capacity
+			) {
+				throw new Error('Retry alias registry unavailable or inconsistent')
+			}
+		}
+
 		const row = countAttempts.get(key) as { total?: unknown } | undefined
 		const total = row?.total
 		if (typeof total !== 'number' || !Number.isSafeInteger(total) || total < 0) {
