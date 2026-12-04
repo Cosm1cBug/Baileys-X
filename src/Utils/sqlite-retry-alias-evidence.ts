@@ -18,6 +18,10 @@ export function makeSQLiteRetryAliasEvidence(db: RetryBudgetSQLiteDatabase, maxP
 	CREATE TABLE IF NOT EXISTS retry_alias_evidence_policy (
 		name TEXT PRIMARY KEY,
 		value INTEGER NOT NULL CHECK (typeof(value) = 'integer' AND value > 0)
+	);
+	CREATE TABLE IF NOT EXISTS retry_alias_evidence_integrity (
+		name TEXT PRIMARY KEY,
+		recorded INTEGER NOT NULL CHECK (typeof(recorded) = 'integer' AND recorded >= 0)
 	)`)
 	const getPn = db.prepare('SELECT pn, lid FROM retry_alias_evidence WHERE pn = ?')
 	const getLid = db.prepare('SELECT pn, lid FROM retry_alias_evidence WHERE lid = ?')
@@ -27,6 +31,9 @@ export function makeSQLiteRetryAliasEvidence(db: RetryBudgetSQLiteDatabase, maxP
 		"INSERT OR IGNORE INTO retry_alias_evidence_policy (name, value) VALUES ('max_pairs', ?)"
 	)
 	const readPolicy = db.prepare("SELECT value FROM retry_alias_evidence_policy WHERE name = 'max_pairs'")
+	const readIntegrity = db.prepare("SELECT recorded FROM retry_alias_evidence_integrity WHERE name = 'pairs'")
+	const insertIntegrity = db.prepare("INSERT INTO retry_alias_evidence_integrity (name, recorded) VALUES ('pairs', 0)")
+	const updateIntegrity = db.prepare("UPDATE retry_alias_evidence_integrity SET recorded = ? WHERE name = 'pairs'")
 
 	return {
 		/** Caller must validate the provenance and lifetime of the supplied mapping. */
@@ -36,6 +43,23 @@ export function makeSQLiteRetryAliasEvidence(db: RetryBudgetSQLiteDatabase, maxP
 			retryAliasCandidate(snapshot.pn, snapshot)
 			db.exec('BEGIN IMMEDIATE')
 			try {
+				const total = (count.get() as { total?: unknown } | undefined)?.total
+				if (typeof total !== 'number' || !Number.isSafeInteger(total) || total < 0)
+					throw new Error('Invalid retry alias evidence count')
+				const integrity = readIntegrity.get() as { recorded?: unknown } | undefined
+				const existingPolicy = readPolicy.get()
+				if (!integrity) {
+					if (total !== 0 || existingPolicy !== undefined) throw new Error('Retry alias integrity missing')
+					insertIntegrity.run()
+				} else if (
+					typeof integrity.recorded !== 'number' ||
+					!Number.isSafeInteger(integrity.recorded) ||
+					integrity.recorded !== total ||
+					!existingPolicy
+				) {
+					throw new Error('Retry alias integrity mismatch')
+				}
+
 				insertPolicy.run(maxPairs)
 				const policy = readPolicy.get() as { value?: unknown } | undefined
 				if (policy?.value !== maxPairs) throw new Error('Retry alias capacity mismatch')
@@ -55,15 +79,13 @@ export function makeSQLiteRetryAliasEvidence(db: RetryBudgetSQLiteDatabase, maxP
 					return 'existing'
 				}
 
-				const total = (count.get() as { total?: unknown } | undefined)?.total
-				if (typeof total !== 'number' || !Number.isSafeInteger(total) || total < 0)
-					throw new Error('Invalid retry alias evidence count')
 				if (total >= maxPairs) {
 					db.exec('COMMIT')
 					return 'full'
 				}
 
 				insert.run(snapshot.pn, snapshot.lid)
+				updateIntegrity.run(total + 1)
 				db.exec('COMMIT')
 				return 'pinned'
 			} catch (error) {

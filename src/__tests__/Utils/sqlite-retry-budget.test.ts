@@ -77,6 +77,36 @@ describe.each([
 		expect(makeSQLiteRetryAliasEvidence(second, 1).pin(pair)).toBe('existing')
 	})
 
+	it('fails closed when pinned alias evidence or its integrity marker is missing', () => {
+		const registry = makeSQLiteRetryAliasEvidence(first, 3)
+		const pair = { pn: '111@s.whatsapp.net', lid: '999@lid' }
+		expect(registry.pin(pair)).toBe('pinned')
+		first.prepare('DELETE FROM retry_alias_evidence WHERE pn = ?').run(pair.pn)
+		expect(() => makeSQLiteRetryAliasEvidence(second, 3).pin(pair)).toThrow('integrity mismatch')
+		first.prepare('INSERT INTO retry_alias_evidence (pn, lid) VALUES (?, ?)').run(pair.pn, pair.lid)
+		first.exec('DELETE FROM retry_alias_evidence_integrity')
+		expect(() => makeSQLiteRetryAliasEvidence(second, 3).pin(pair)).toThrow('integrity missing')
+	})
+
+	it('fails closed for pre-integrity alias records without inventing migration evidence', () => {
+		const registry = makeSQLiteRetryAliasEvidence(first, 3)
+		const pair = { pn: '111@s.whatsapp.net', lid: '999@lid' }
+		first.prepare('INSERT INTO retry_alias_evidence (pn, lid) VALUES (?, ?)').run(pair.pn, pair.lid)
+		first.exec("INSERT INTO retry_alias_evidence_policy (name, value) VALUES ('max_pairs', 3)")
+		expect(() => registry.pin(pair)).toThrow('integrity missing')
+	})
+
+	it('rolls back alias insertion when its integrity update fails', () => {
+		const registry = makeSQLiteRetryAliasEvidence(first, 3)
+		const pair = { pn: '111@s.whatsapp.net', lid: '999@lid' }
+		first.exec(
+			"CREATE TRIGGER fail_alias_integrity BEFORE UPDATE ON retry_alias_evidence_integrity BEGIN SELECT RAISE(ABORT, 'failure'); END"
+		)
+		expect(() => registry.pin(pair)).toThrow('failure')
+		first.exec('DROP TRIGGER fail_alias_integrity')
+		expect(registry.pin(pair)).toBe('pinned')
+	})
+
 	it('serializes conflicting alias evidence across processes', async () => {
 		makeSQLiteRetryBudgetStore(first)
 		const worker = join(process.cwd(), 'test/fixtures/sqlite-retry-work-worker.mjs')
