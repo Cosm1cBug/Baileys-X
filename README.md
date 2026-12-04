@@ -400,13 +400,11 @@ Retry budgets are separate from authentication state and temporary metadata cach
 ```ts
 import Database from 'better-sqlite3'
 import { mkdirSync } from 'node:fs'
-import makeWASocket, { makeSQLiteRetryBudgetStore, useMultiFileAuthState } from '@whiskeysockets/baileys'
+import makeWASocket, { configureSQLiteRetryDatabase, makeSQLiteRetryBudgetStore, useMultiFileAuthState } from '@whiskeysockets/baileys'
 
 mkdirSync('./data', { recursive: true })
 const db = new Database('./data/retry-budget.db')
-db.pragma('journal_mode = WAL')
-db.pragma('busy_timeout = 5000')
-db.pragma('synchronous = NORMAL')
+configureSQLiteRetryDatabase(db) // WAL, synchronous=FULL, busy_timeout=5000; verifies settings
 
 const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys')
 const sock = makeWASocket({
@@ -420,7 +418,7 @@ sock.ev.on('creds.update', saveCreds)
 // On shutdown, stop the socket and wait for in-flight operations before db.close().
 ```
 
-The adapter uses `BEGIN IMMEDIATE` to initialize, check, and increment a counter atomically, including across connections to the same SQLite database. It never expires or deletes counters; monitor database growth and backups deliberately. There is no proven safe automatic pruning horizon: deleting a row can reset an exhausted budget and allow a replay. Do not prune live retry records without an application-specific, verified retention policy. Use one database per WhatsApp account: keys do not include the local account. Use SQLite on storage with reliable SQLite locking; this is not a Redis or multi-host coordination adapter. WAL and `synchronous = NORMAL` have power-loss durability trade-offs; select SQLite settings appropriate for your environment. SQLite calls are synchronous and can block the event loop while waiting for locks.
+The adapter uses `BEGIN IMMEDIATE` to initialize, check, and increment a counter atomically, including across connections to the same SQLite database. It never expires or deletes counters; monitor database growth and backups deliberately. There is no proven safe automatic pruning horizon: deleting a row can reset an exhausted budget and allow a replay. Do not prune live retry records without an application-specific, verified retention policy. Use one database per WhatsApp account: keys do not include the local account. Use SQLite on storage with reliable SQLite locking; this is not a Redis or multi-host coordination adapter. Configure every connection before use; `synchronous` and the busy timeout are connection-specific. The helper requires a file-backed database and verifies WAL and `synchronous = FULL`, but storage and filesystem behavior still determine actual power-loss durability. SQLite calls are synchronous and can block the event loop while waiting for locks.
 
 For an upgrade, keep the previous retry cache available while missing SQLite rows are initialized. A lost or expired old cache cannot be recovered by SQLite. Stop old writers before migrating; mixed old/new workers and independently different legacy caches cannot safely coordinate migration. SQLite persists an upper bound for its legacy migration window; the old cache's deadline may stop migration earlier. Once a SQLite row exists, the SQLite counter is authoritative.
 
@@ -429,6 +427,8 @@ For an upgrade, keep the previous retry cache available while missing SQLite row
 For aggregate monitoring, supply `onRetryBudgetExhausted: ({ direction, count }) => { /* increment a metric */ }` in the socket options. It runs synchronously once per budget-rejected incoming retry request or outgoing resend attempt, including repeated rejections, not once per exhausted message. It has no message or JID identifiers. Keep it fast and synchronous; callback exceptions are logged and do not change the retry decision. It does not report placeholder-only budget checks or storage errors.
 
 **Retry limits are not replay protection or rate limiting.** Repeated retry receipts can consume the budget repeatedly; raw PN and LID representations are not unified in budget keys. The per-message budget does not prevent a storm spread across many messages. Deployments should account for these limitations until replay-safe identity and rate-limit policies are implemented.
+
+The SQLite adapter also exposes a `consumeOnce` storage primitive for future replay-safe callers. `RetryBudget.consumeOnce` uses an attempt-capable atomic store and the existing v2/legacy initializer; it fails rather than falling back to a non-atomic cache. It atomically records a caller-supplied attempt token and charges a budget, but **the socket retry flow does not use it**. Correct token derivation and migration are not yet established. Tokens are stored verbatim and never pruned; do not put secrets or sensitive payloads in them. Only accepted attempts are recorded. A crash or send failure after committing still consumes the attempt: there is no automatic refund. Send outcomes are not currently tracked by this primitive, and recovery after failure is not implemented by it. Existing budgets have no historical attempt tokens. Once `consumeOnce` activates a SQLite budget, this version rejects ordinary unkeyed consumption for that budget while still allowing inspection; older versions or other writers that do not enforce the marker can bypass this guard, so stop them before migration. Both SQLite budget paths fail closed if a counter is missing, lower than the number of retained attempt tokens, or the token count differs from its integrity record. The check counts token rows inside the write transaction, so its cost grows with the number of retained tokens for that budget. Existing attempt-mode records created before the integrity record was introduced fail closed; no automatic migration is supplied. Loss of all state evidence together, or replacement of a token without changing the number of tokens, cannot be detected by this count-based check.
 
 > [!NOTE]
 > When a message is received/sent, due to signal sessions needing updating, the auth keys (`authState.keys`) will update. Whenever that happens, you must save the updated keys (`authState.keys.set()` is called). Not doing so will prevent your messages from reaching the recipient & cause other unexpected consequences. The `useMultiFileAuthState` function automatically takes care of that, but for any other serious implementation -- you will need to be very careful with the key state management.

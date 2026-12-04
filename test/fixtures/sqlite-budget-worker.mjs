@@ -1,9 +1,9 @@
-import { DatabaseSync } from 'node:sqlite'
+import { openRetryTestDatabase } from './sqlite-test-driver.mjs'
 import { RetryBudget } from '../../src/Utils/retry-budget.ts'
 import { makeSQLiteRetryBudgetStore } from '../../src/Utils/sqlite-retry-budget.ts'
 
-const db = new DatabaseSync(process.argv[2])
-db.exec('PRAGMA busy_timeout=5000')
+const db = await openRetryTestDatabase(process.argv[2])
+db.exec('PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000')
 const values = new Map()
 const cache = {
 	get: key => values.get(key),
