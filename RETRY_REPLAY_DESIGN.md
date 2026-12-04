@@ -139,7 +139,11 @@ would split a budget, so their meaning must be resolved before use. The pair is
 not authenticated, alias changes are not reconciled, and the utility is not
 used in socket processing. An experimental SQLite evidence registry can pin
 caller-supplied user-level pairs with a shared row limit and reject conflicting
-PN or LID pairs atomically. It is independent of work acceptance and has no
+PN or LID pairs atomically. A conflicting pair permanently blocks the entire
+registry, including unrelated pins, until a future explicit reconciliation
+procedure; this is an availability trade-off and does not revoke previously
+returned results. Missing registry state fails closed, including databases from
+prior versions of this experimental registry, which need an explicit migration. It is independent of work acceptance and has no
 resolver, migration, release or old-writer fence. A transactional count seal
 now detects missing pair rows and a missing integrity marker when other evidence
 survives; pre-seal registry records fail closed pending explicit migration.

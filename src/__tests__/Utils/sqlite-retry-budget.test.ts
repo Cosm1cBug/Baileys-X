@@ -69,12 +69,21 @@ describe.each([
 		const pair = { pn: '111@s.whatsapp.net', lid: '999@lid' }
 		expect(firstRegistry.pin(pair)).toBe('pinned')
 		expect(secondRegistry.pin(pair)).toBe('existing')
-		expect(() => secondRegistry.pin({ ...pair, lid: '888@lid' })).toThrow('Conflicting')
-		expect(() => secondRegistry.pin({ ...pair, pn: '222@s.whatsapp.net' })).toThrow('Conflicting')
 		expect(secondRegistry.pin({ pn: '222@s.whatsapp.net', lid: '888@lid' })).toBe('full')
 		expect(() => makeSQLiteRetryAliasEvidence(second, 2).pin(pair)).toThrow('capacity mismatch')
 		expect(() => firstRegistry.pin({ pn: '111:2@s.whatsapp.net', lid: '999@lid' })).toThrow()
 		expect(makeSQLiteRetryAliasEvidence(second, 1).pin(pair)).toBe('existing')
+	})
+
+	it.each(['pn', 'lid'] as const)('durably blocks the registry on conflicting %s mapping', side => {
+		const a = makeSQLiteRetryAliasEvidence(first, 3)
+		const pair = { pn: '111@s.whatsapp.net', lid: '999@lid' }
+		expect(a.pin(pair)).toBe('pinned')
+		const conflicting = side === 'pn' ? { ...pair, lid: '888@lid' } : { ...pair, pn: '222@s.whatsapp.net' }
+		expect(() => a.pin(conflicting)).toThrow('Conflicting retry alias evidence')
+		const restarted = makeSQLiteRetryAliasEvidence(second, 3)
+		expect(() => restarted.pin(pair)).toThrow('registry blocked')
+		expect(() => restarted.pin({ pn: '333@s.whatsapp.net', lid: '777@lid' })).toThrow('registry blocked')
 	})
 
 	it('fails closed when pinned alias evidence or its integrity marker is missing', () => {
@@ -86,6 +95,14 @@ describe.each([
 		first.prepare('INSERT INTO retry_alias_evidence (pn, lid) VALUES (?, ?)').run(pair.pn, pair.lid)
 		first.exec('DELETE FROM retry_alias_evidence_integrity')
 		expect(() => makeSQLiteRetryAliasEvidence(second, 3).pin(pair)).toThrow('integrity missing')
+	})
+
+	it('fails closed when a pre-conflict-state registry lacks a state marker', () => {
+		const registry = makeSQLiteRetryAliasEvidence(first, 3)
+		const pair = { pn: '111@s.whatsapp.net', lid: '999@lid' }
+		expect(registry.pin(pair)).toBe('pinned')
+		first.exec('DELETE FROM retry_alias_evidence_state')
+		expect(() => makeSQLiteRetryAliasEvidence(second, 3).pin(pair)).toThrow('state missing')
 	})
 
 	it('fails closed for pre-integrity alias records without inventing migration evidence', () => {
@@ -123,6 +140,9 @@ describe.each([
 		expect(String(rejected.reason.stderr)).toContain('Conflicting retry alias evidence')
 		const total = first.prepare('SELECT COUNT(*) AS total FROM retry_alias_evidence').get() as { total: number }
 		expect(total.total).toBe(1)
+		expect(() => makeSQLiteRetryAliasEvidence(second, 5).pin({ pn: '111@s.whatsapp.net', lid: '999@lid' })).toThrow(
+			'registry blocked'
+		)
 	}, 30000)
 
 	it('rolls back failed alias pinning and preserves existing evidence', () => {
