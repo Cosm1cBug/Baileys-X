@@ -4,11 +4,29 @@ import { makeSQLiteRetryAliasEvidence } from '../../src/Utils/sqlite-retry-alias
 
 const db = await openRetryTestDatabase(process.argv[2])
 db.exec('PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000')
-const store = makeSQLiteRetryBudgetStore(db)
+const connection = process.argv[3] === 'migrate-crash-before-commit' ? {
+	exec: sql => db.exec(sql),
+	prepare: sql => {
+		const statement = db.prepare(sql)
+		return {
+			get: (...args) => statement.get(...args),
+			run: (...args) => {
+				const result = statement.run(...args)
+				if (sql.startsWith('INSERT INTO retry_alias_counter_migration_source')) process.kill(process.pid, 'SIGKILL')
+				return result
+			}
+		}
+	}
+} : db
+const store = makeSQLiteRetryBudgetStore(connection)
 if (process.argv[3] === 'pin-alias') {
 	console.log(makeSQLiteRetryAliasEvidence(db, 5).pin({ pn: '111@s.whatsapp.net', lid: `${process.argv[4]}@lid` }))
 } else if (process.argv[3] === 'accept') {
 	console.log(store.acceptWork('shared-work', 3, 0, 'attempt', 'reference', 4, 100).status)
+} else if (process.argv[3] === 'migrate-counters' || process.argv[3] === 'migrate-crash-before-commit' || process.argv[3] === 'migrate-crash-after-commit') {
+	const result = store.migrateCounterAliases(process.argv[4], process.argv.slice(5))
+	if (process.argv[3] === 'migrate-crash-after-commit') process.kill(process.pid, 'SIGKILL')
+	console.log(JSON.stringify(result))
 } else if (process.argv[3] === 'legacy-write') {
 	// Models an older writer that knows only the counter table and ignores quarantine.
 	db.exec('BEGIN IMMEDIATE')

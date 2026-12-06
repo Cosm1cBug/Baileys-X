@@ -53,6 +53,23 @@ gates below are met and the end-to-end regression suite passes.
   returned to a worker cannot be revoked. Stop/fence all such writers and in-flight
   sends before relying on it. Diagnostic reads may still expose records; do not
   send based on them. Loss or deletion of all quarantine evidence is undetectable.
+- The experimental SQLite `migrateCounterAliases` supports only an offline,
+  operator-supplied complete set of existing v2 **counter-only** source rows for
+  a supplied canonical target. One immediate transaction checks registry health,
+  sums the source counts (conservative if attempts overlap), persists a migration
+  manifest, preserves source counters, and quarantines source keys. If the sum is
+  positive it creates a terminal `unknown` historical marker so the conservative
+  strategy blocks any additional retry; if zero, it permits one later retry.
+  Repeating the same manifest checks the retained evidence and is idempotent.
+  Missing counters, tokenized/work histories, pre-existing targets and conflicting
+  manifests fail closed. SQLite triggers fence ordinary same-database old writes,
+  and crash tests cover before/after commit. The caller must independently verify
+  the target, all aliases and source provenance, stop writers using other stores,
+  and fence in-flight sends. This API neither discovers aliases nor proves their
+  relationship to the target, and does not migrate caches, legacy-only keys,
+  old work, or pre-marker work/registry state. Manifests and source tombstones
+  remain indefinitely and lack a separate aggregate cap. It is not wired to
+  socket admission and is not a complete production migration.
 - Define a protocol-supported replay horizon before any token pruning. Retain
   enough durable evidence that cleanup cannot reopen a consumed budget. Enforce
   both per-key and aggregate retry limits and bound token storage and queues.

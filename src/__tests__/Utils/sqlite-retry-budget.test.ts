@@ -685,6 +685,235 @@ describe.each([
 		expect(makeSQLiteRetryBudgetStore(second).get('conservative')).toBe(1)
 	}, 30000)
 
+	it('migrates counter-only aliases conservatively and idempotently without a refund', async () => {
+		const registry = makeSQLiteRetryAliasEvidence(first, 5)
+		registry.pin({ pn: '111@s.whatsapp.net', lid: '999@lid' })
+		const target = registry.canonicalKey({
+			chat: '123@g.us',
+			participant: '999:2@lid',
+			messageId: 'id',
+			direction: 'outgoing'
+		})
+		const pn = retryBudgetKey({
+			chat: '123@g.us',
+			participant: '111:2@s.whatsapp.net',
+			messageId: 'id',
+			direction: 'outgoing'
+		})
+		const lid = retryBudgetKey({ chat: '123@g.us', participant: '999:2@lid', messageId: 'id', direction: 'outgoing' })
+		const store = makeSQLiteRetryBudgetStore(first)
+		expect(store.apply(pn, 10, 2, false)).toEqual({ accepted: true, count: 2 })
+		expect(store.apply(lid, 10, 3, false)).toEqual({ accepted: true, count: 3 })
+		expect(store.migrateCounterAliases(target, [pn, lid])).toEqual({ status: 'migrated', count: 5 })
+		const restarted = makeSQLiteRetryBudgetStore(second)
+		expect(restarted.migrateCounterAliases(target, [lid, pn])).toEqual({ status: 'existing', count: 5 })
+		expect(() => restarted.migrateCounterAliases(target, [pn])).toThrow('Conflicting retry alias migration')
+		expect(restarted.get(pn)).toBe(2)
+		expect(restarted.get(lid)).toBe(3)
+		expect(restarted.get(target)).toBe(5)
+		expect(restarted.getWork(target, CONSERVATIVE_RETRY_TOKEN)?.state).toEqual({
+			status: 'unknown',
+			owner: 'historical-migration:v1'
+		})
+		const service = new RetryWorkService(restarted, { limit: 10, maxActive: 5, maxRetained: 100 })
+		expect(await service.acceptConservative({ key: target, workRef: 'new-ref', initial: 0 })).toEqual({
+			status: 'ambiguous',
+			count: 5
+		})
+		expect(() =>
+			second.prepare('UPDATE retry_budget SET attempts = attempts + 1 WHERE budget_key = ?').run(pn)
+		).toThrow('quarantined')
+		expect(() =>
+			restarted.transitionWork(target, CONSERVATIVE_RETRY_TOKEN, { type: 'claim', owner: 'worker' })
+		).toThrow()
+	})
+
+	it('allows one conservative retry after migrating explicit zero counts', async () => {
+		const registry = makeSQLiteRetryAliasEvidence(first, 5)
+		registry.pin({ pn: '111@s.whatsapp.net', lid: '999@lid' })
+		const target = registry.canonicalKey({
+			chat: '123@g.us',
+			participant: '999@lid',
+			messageId: 'id',
+			direction: 'outgoing'
+		})
+		const source = retryBudgetKey({
+			chat: '123@g.us',
+			participant: '111@s.whatsapp.net',
+			messageId: 'id',
+			direction: 'outgoing'
+		})
+		const store = makeSQLiteRetryBudgetStore(first)
+		expect(store.apply(source, 10, 0, false)).toEqual({ accepted: true, count: 0 })
+		expect(store.migrateCounterAliases(target, [source])).toEqual({ status: 'migrated', count: 0 })
+		const service = new RetryWorkService(store, { limit: 10, maxActive: 5, maxRetained: 100 })
+		expect(await service.acceptConservative({ key: target, workRef: 'ref', initial: 0 })).toEqual({
+			status: 'accepted',
+			count: 1
+		})
+		expect(store.migrateCounterAliases(target, [source])).toEqual({ status: 'existing', count: 0 })
+		await expect(service.acceptConservative({ key: target, workRef: 'ref', initial: 0 })).resolves.toEqual({
+			status: 'ambiguous',
+			count: 1
+		})
+	})
+
+	it('serializes concurrent alias migrations across worker processes', async () => {
+		const registry = makeSQLiteRetryAliasEvidence(first, 5)
+		registry.pin({ pn: '111@s.whatsapp.net', lid: '999@lid' })
+		const target = registry.canonicalKey({
+			chat: '123@g.us',
+			participant: '999@lid',
+			messageId: 'id',
+			direction: 'outgoing'
+		})
+		const source = retryBudgetKey({
+			chat: '123@g.us',
+			participant: '111@s.whatsapp.net',
+			messageId: 'id',
+			direction: 'outgoing'
+		})
+		const store = makeSQLiteRetryBudgetStore(first)
+		expect(store.apply(source, 10, 2, false)).toEqual({ accepted: true, count: 2 })
+		const worker = join(process.cwd(), 'test/fixtures/sqlite-retry-work-worker.mjs')
+		const run = promisify(execFile)
+		const results = await Promise.all(
+			Array.from({ length: 3 }, () =>
+				run(process.execPath, ['--import', 'tsx', worker, join(dir, 'retry.db'), 'migrate-counters', target, source], {
+					env: { ...process.env, RETRY_SQLITE_DRIVER: name }
+				})
+			)
+		)
+		expect(results.map(result => JSON.parse(result.stdout.trim()).status).sort()).toEqual([
+			'existing',
+			'existing',
+			'migrated'
+		])
+		expect(makeSQLiteRetryBudgetStore(second).get(target)).toBe(2)
+	}, 30000)
+
+	it('serializes a legacy writer racing with counter migration', async () => {
+		const registry = makeSQLiteRetryAliasEvidence(first, 5)
+		registry.pin({ pn: '111@s.whatsapp.net', lid: '999@lid' })
+		const target = registry.canonicalKey({
+			chat: '123@g.us',
+			participant: '999@lid',
+			messageId: 'id',
+			direction: 'outgoing'
+		})
+		const source = retryBudgetKey({
+			chat: '123@g.us',
+			participant: '111@s.whatsapp.net',
+			messageId: 'id',
+			direction: 'outgoing'
+		})
+		const store = makeSQLiteRetryBudgetStore(first)
+		expect(store.apply(source, 10, 2, false)).toEqual({ accepted: true, count: 2 })
+		const worker = join(process.cwd(), 'test/fixtures/sqlite-retry-work-worker.mjs')
+		const run = promisify(execFile)
+		const opts = { env: { ...process.env, RETRY_SQLITE_DRIVER: name } }
+		const [migration, legacy] = await Promise.allSettled([
+			run(
+				process.execPath,
+				['--import', 'tsx', worker, join(dir, 'retry.db'), 'migrate-counters', target, source],
+				opts
+			),
+			run(process.execPath, ['--import', 'tsx', worker, join(dir, 'retry.db'), 'legacy-write', source], opts)
+		])
+		expect(migration.status).toBe('fulfilled')
+		if (legacy.status === 'rejected') expect(String(legacy.reason.stderr)).toContain('quarantined')
+		expect(store.get(target)).toBe(legacy.status === 'fulfilled' ? 3 : 2)
+		expect(store.get(source)).toBe(store.get(target))
+		expect(() => store.apply(source, 10, 0, true)).toThrow('quarantined')
+	}, 30000)
+
+	it('recovers counter migration across termination before and after commit', async () => {
+		const registry = makeSQLiteRetryAliasEvidence(first, 5)
+		registry.pin({ pn: '111@s.whatsapp.net', lid: '999@lid' })
+		const target = registry.canonicalKey({
+			chat: '123@g.us',
+			participant: '999@lid',
+			messageId: 'id',
+			direction: 'outgoing'
+		})
+		const source = retryBudgetKey({
+			chat: '123@g.us',
+			participant: '111@s.whatsapp.net',
+			messageId: 'id',
+			direction: 'outgoing'
+		})
+		const store = makeSQLiteRetryBudgetStore(first)
+		expect(store.apply(source, 10, 2, false)).toEqual({ accepted: true, count: 2 })
+		const worker = join(process.cwd(), 'test/fixtures/sqlite-retry-work-worker.mjs')
+		const crash = async (mode: string) => {
+			try {
+				await promisify(execFile)(
+					process.execPath,
+					['--import', 'tsx', worker, join(dir, 'retry.db'), mode, target, source],
+					{ env: { ...process.env, RETRY_SQLITE_DRIVER: name } }
+				)
+				throw new Error('Worker did not terminate')
+			} catch (error) {
+				expect((error as { signal?: string }).signal).toBe('SIGKILL')
+			}
+		}
+
+		await crash('migrate-crash-before-commit')
+		const restarted = makeSQLiteRetryBudgetStore(second)
+		expect(restarted.get(target)).toBeUndefined()
+		expect(restarted.apply(source, 10, 0, false)).toEqual({ accepted: true, count: 2 })
+		await crash('migrate-crash-after-commit')
+		expect(restarted.migrateCounterAliases(target, [source])).toEqual({ status: 'existing', count: 2 })
+		expect(() => restarted.apply(source, 10, 0, true)).toThrow('quarantined')
+	}, 30000)
+
+	it('rolls back a migration on interrupted evidence writes and rejects missing or tokenized histories', () => {
+		const registry = makeSQLiteRetryAliasEvidence(first, 5)
+		registry.pin({ pn: '111@s.whatsapp.net', lid: '999@lid' })
+		const target = registry.canonicalKey({
+			chat: '123@g.us',
+			participant: '999@lid',
+			messageId: 'id',
+			direction: 'outgoing'
+		})
+		const source = retryBudgetKey({
+			chat: '123@g.us',
+			participant: '111@s.whatsapp.net',
+			messageId: 'id',
+			direction: 'outgoing'
+		})
+		const missing = retryBudgetKey({ chat: '123@g.us', participant: '999@lid', messageId: 'id', direction: 'outgoing' })
+		const store = makeSQLiteRetryBudgetStore(first)
+		expect(store.apply(source, 10, 2, false)).toEqual({ accepted: true, count: 2 })
+		expect(() => store.migrateCounterAliases(target, [source, missing])).toThrow('manual reconciliation')
+		first.exec(
+			"CREATE TRIGGER fail_migration BEFORE INSERT ON retry_alias_counter_migration_source BEGIN SELECT RAISE(ABORT, 'failure'); END"
+		)
+		expect(() => store.migrateCounterAliases(target, [source])).toThrow('failure')
+		first.exec('DROP TRIGGER fail_migration')
+		expect(store.get(target)).toBeUndefined()
+		expect(store.apply(source, 10, 0, false)).toEqual({ accepted: true, count: 2 })
+		expect(makeSQLiteRetryBudgetStore(second).migrateCounterAliases(target, [source])).toEqual({
+			status: 'migrated',
+			count: 2
+		})
+		const otherTarget = registry.canonicalKey({
+			chat: '123@g.us',
+			participant: '999@lid',
+			messageId: 'other',
+			direction: 'outgoing'
+		})
+		const tokenized = retryBudgetKey({
+			chat: '123@g.us',
+			participant: '111@s.whatsapp.net',
+			messageId: 'other',
+			direction: 'outgoing'
+		})
+		expect(store.consumeOnce(tokenized, 10, 0, 'prior')).toEqual({ status: 'accepted', count: 1 })
+		expect(() => store.migrateCounterAliases(otherTarget, [tokenized])).toThrow('manual reconciliation')
+		expect(store.get(otherTarget)).toBeUndefined()
+	})
+
 	it('atomically quarantines known aliases without changing their history', () => {
 		const a = makeSQLiteRetryBudgetStore(first)
 		const b = makeSQLiteRetryBudgetStore(second)

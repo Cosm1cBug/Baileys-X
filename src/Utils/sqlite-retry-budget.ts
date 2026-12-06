@@ -11,6 +11,8 @@ export type SQLiteRetryWork = { key: string; token: string; workRef: string; sta
 export type SQLiteRetryWorkStore = RetryBudgetReplayStore & {
 	/** Block these exact keys in this database, including ordinary older SQL writers; see fencing limitations. */
 	quarantineKeys(keys: string[]): void
+	/** Offline counter-only migration; callers must stop external writers and enumerate every alias. */
+	migrateCounterAliases(target: string, sources: string[]): { status: 'migrated' | 'existing'; count: number }
 	acceptWork(
 		key: string,
 		limit: number,
@@ -79,6 +81,16 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): SQLit
 		recorded INTEGER NOT NULL CHECK (typeof(recorded) = 'integer' AND recorded >= 0)
 	);
 	CREATE TABLE IF NOT EXISTS retry_budget_quarantine (budget_key TEXT PRIMARY KEY);
+	CREATE TABLE IF NOT EXISTS retry_alias_counter_migration (
+		target TEXT PRIMARY KEY,
+		manifest TEXT NOT NULL,
+		attempts INTEGER NOT NULL CHECK (typeof(attempts) = 'integer' AND attempts >= 0)
+	);
+	CREATE TABLE IF NOT EXISTS retry_alias_counter_migration_source (
+		source TEXT PRIMARY KEY,
+		target TEXT NOT NULL,
+		attempts INTEGER NOT NULL CHECK (typeof(attempts) = 'integer' AND attempts >= 0)
+	);
 	CREATE TABLE IF NOT EXISTS retry_work_mode (budget_key TEXT PRIMARY KEY);
 	CREATE TABLE IF NOT EXISTS retry_work_strategy (
 		budget_key TEXT PRIMARY KEY,
@@ -128,6 +140,19 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): SQLit
 	BEGIN SELECT RAISE(ABORT, 'retry quarantine is permanent'); END;
 	CREATE TRIGGER IF NOT EXISTS retry_quarantine_marker_delete BEFORE DELETE ON retry_budget_quarantine
 	BEGIN SELECT RAISE(ABORT, 'retry quarantine is permanent'); END`)
+	const selectMigration = db.prepare('SELECT manifest, attempts FROM retry_alias_counter_migration WHERE target = ?')
+	const insertMigration = db.prepare(
+		'INSERT INTO retry_alias_counter_migration (target, manifest, attempts) VALUES (?, ?, ?)'
+	)
+	const selectMigrationSource = db.prepare(
+		'SELECT target, attempts FROM retry_alias_counter_migration_source WHERE source = ?'
+	)
+	const insertMigrationSource = db.prepare(
+		'INSERT INTO retry_alias_counter_migration_source (source, target, attempts) VALUES (?, ?, ?)'
+	)
+	const insertHistoricalWork = db.prepare(
+		"INSERT INTO retry_work (budget_key, token, work_ref, status, owner) VALUES (?, ?, 'historical-migration:v1', 'unknown', 'historical-migration:v1')"
+	)
 	const selectQuarantine = db.prepare('SELECT 1 AS present FROM retry_budget_quarantine WHERE budget_key = ?')
 	const insertQuarantine = db.prepare('INSERT OR IGNORE INTO retry_budget_quarantine (budget_key) VALUES (?)')
 	const select = db.prepare('SELECT attempts FROM retry_budget WHERE budget_key = ?')
@@ -339,6 +364,127 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): SQLit
 	}
 
 	return {
+		migrateCounterAliases(target, sources) {
+			if (
+				typeof target !== 'string' ||
+				!target.startsWith('retry:canonical:v1:') ||
+				Buffer.byteLength(target) > 4096 ||
+				!Array.isArray(sources) ||
+				sources.length < 1 ||
+				sources.length > 64 ||
+				sources.some(
+					source => typeof source !== 'string' || !source.startsWith('retry:v2:') || Buffer.byteLength(source) > 4096
+				) ||
+				new Set(sources).size !== sources.length
+			)
+				throw new Error('Invalid retry alias migration')
+			const ordered = [...sources].sort()
+			const manifest = JSON.stringify(ordered)
+			db.exec('BEGIN IMMEDIATE')
+			try {
+				const existing = selectMigration.get(target) as { manifest?: unknown; attempts?: unknown } | undefined
+				if (existing) {
+					if (
+						existing.manifest !== manifest ||
+						typeof existing.attempts !== 'number' ||
+						!Number.isSafeInteger(existing.attempts) ||
+						existing.attempts < 0
+					)
+						throw new Error('Conflicting retry alias migration')
+					let sum = 0
+					for (const source of ordered) {
+						const row = selectMigrationSource.get(source) as { target?: unknown; attempts?: unknown } | undefined
+						if (
+							!row ||
+							row.target !== target ||
+							typeof row.attempts !== 'number' ||
+							!Number.isSafeInteger(row.attempts) ||
+							row.attempts < 0 ||
+							read(source) !== row.attempts ||
+							!selectQuarantine.get(source)
+						)
+							throw new Error('Inconsistent retry alias migration evidence')
+						sum += row.attempts
+						if (!Number.isSafeInteger(sum)) throw new Error('Invalid retry alias migration total')
+					}
+
+					const targetCount = read(target)
+					validateEvidence(target, targetCount)
+					if (sum !== existing.attempts || targetCount === undefined || targetCount < sum)
+						throw new Error('Inconsistent retry alias migration evidence')
+					if (sum > 0) {
+						const work = decodeWork(selectWork.get(target, CONSERVATIVE_RETRY_TOKEN))
+						if (
+							!work ||
+							work.workRef !== 'historical-migration:v1' ||
+							work.state.status !== 'unknown' ||
+							work.state.owner !== 'historical-migration:v1'
+						)
+							throw new Error('Inconsistent retry alias migration evidence')
+					}
+
+					db.exec('COMMIT')
+					return { status: 'existing', count: existing.attempts }
+				}
+
+				const targetCount = read(target)
+				const targetEvidence = validateEvidence(target, targetCount)
+				if (targetCount !== undefined || targetEvidence.attemptMode)
+					throw new Error('Retry migration target is not empty')
+				let total = 0
+				const sourceCounts: number[] = []
+				for (const source of ordered) {
+					if (selectMigrationSource.get(source)) throw new Error('Retry alias source already migrated')
+					const count = read(source)
+					const evidence = validateEvidence(source, count)
+					if (count === undefined || evidence.attemptMode)
+						throw new Error('Retry alias source requires manual reconciliation')
+					total += count
+					if (!Number.isSafeInteger(total)) throw new Error('Invalid retry alias migration total')
+					sourceCounts.push(count)
+				}
+
+				if (total > 0) {
+					const policy = readRetentionPolicy.get() as { value?: unknown } | undefined
+					if (policy) {
+						if (
+							typeof policy.value !== 'number' ||
+							!Number.isSafeInteger(policy.value) ||
+							policy.value < 1 ||
+							policy.value > 100000000
+						)
+							throw new Error('Invalid retry evidence capacity')
+						if (retentionFull(policy.value)) throw new Error('Retry evidence capacity exhausted')
+					}
+				}
+
+				insert.run(target, total)
+				if (total > 0) {
+					insertIntegrity.run(target)
+					activateAttemptMode.run(target)
+					activateWorkMode.run(target)
+					insertWorkStrategy.run(target, 'conservative')
+					insertAttempt.run(target, CONSERVATIVE_RETRY_TOKEN)
+					insertHistoricalWork.run(target, CONSERVATIVE_RETRY_TOKEN)
+					updateIntegrity.run(1, target)
+				}
+
+				insertMigration.run(target, manifest, total)
+				for (const [index, source] of ordered.entries()) {
+					insertMigrationSource.run(source, target, sourceCounts[index]!)
+					insertQuarantine.run(source)
+				}
+
+				db.exec('COMMIT')
+				return { status: 'migrated', count: total }
+			} catch (error) {
+				try {
+					db.exec('ROLLBACK')
+				} catch {}
+
+				throw error
+			}
+		},
 		quarantineKeys(keys) {
 			if (
 				!Array.isArray(keys) ||
@@ -462,7 +608,13 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): SQLit
 				if (retentionPolicy?.value !== maxRetained) throw new Error('Retry evidence capacity mismatch')
 				if (selectAttempt.get(key, token)) {
 					const work = decodeWork(selectWork.get(key, token))
-					if (!work || work.workRef !== workRef || count === undefined) throw new Error('Contradictory retry work')
+					const historical =
+						strategy === 'conservative' &&
+						work?.workRef === 'historical-migration:v1' &&
+						work.state.status === 'unknown' &&
+						work.state.owner === 'historical-migration:v1'
+					if (!work || (!historical && work.workRef !== workRef) || count === undefined)
+						throw new Error('Contradictory retry work')
 					db.exec('COMMIT')
 					return { status: 'duplicate', count }
 				}
