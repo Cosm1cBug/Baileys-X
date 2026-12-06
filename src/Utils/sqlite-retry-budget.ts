@@ -9,7 +9,7 @@ import {
 
 export type SQLiteRetryWork = { key: string; token: string; workRef: string; state: RetryWorkState }
 export type SQLiteRetryWorkStore = RetryBudgetReplayStore & {
-	/** Permanently block current adapter mutations for these exact keys; not a writer fence. */
+	/** Block these exact keys in this database, including ordinary older SQL writers; see fencing limitations. */
 	quarantineKeys(keys: string[]): void
 	acceptWork(
 		key: string,
@@ -96,7 +96,38 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): SQLit
 	CREATE TABLE IF NOT EXISTS retry_work_policy (
 		name TEXT PRIMARY KEY,
 		value INTEGER NOT NULL CHECK (typeof(value) = 'integer' AND value > 0)
-	)`)
+	);
+	CREATE TRIGGER IF NOT EXISTS retry_quarantine_budget_insert BEFORE INSERT ON retry_budget
+	WHEN EXISTS (SELECT 1 FROM retry_budget_quarantine WHERE budget_key = NEW.budget_key)
+	BEGIN SELECT RAISE(ABORT, 'retry budget quarantined'); END;
+	CREATE TRIGGER IF NOT EXISTS retry_quarantine_budget_update BEFORE UPDATE ON retry_budget
+	WHEN EXISTS (SELECT 1 FROM retry_budget_quarantine WHERE budget_key IN (OLD.budget_key, NEW.budget_key))
+	BEGIN SELECT RAISE(ABORT, 'retry budget quarantined'); END;
+	CREATE TRIGGER IF NOT EXISTS retry_quarantine_budget_delete BEFORE DELETE ON retry_budget
+	WHEN EXISTS (SELECT 1 FROM retry_budget_quarantine WHERE budget_key = OLD.budget_key)
+	BEGIN SELECT RAISE(ABORT, 'retry budget quarantined'); END;
+	CREATE TRIGGER IF NOT EXISTS retry_quarantine_attempt_insert BEFORE INSERT ON retry_budget_attempt
+	WHEN EXISTS (SELECT 1 FROM retry_budget_quarantine WHERE budget_key = NEW.budget_key)
+	BEGIN SELECT RAISE(ABORT, 'retry budget quarantined'); END;
+	CREATE TRIGGER IF NOT EXISTS retry_quarantine_attempt_update BEFORE UPDATE ON retry_budget_attempt
+	WHEN EXISTS (SELECT 1 FROM retry_budget_quarantine WHERE budget_key IN (OLD.budget_key, NEW.budget_key))
+	BEGIN SELECT RAISE(ABORT, 'retry budget quarantined'); END;
+	CREATE TRIGGER IF NOT EXISTS retry_quarantine_attempt_delete BEFORE DELETE ON retry_budget_attempt
+	WHEN EXISTS (SELECT 1 FROM retry_budget_quarantine WHERE budget_key = OLD.budget_key)
+	BEGIN SELECT RAISE(ABORT, 'retry budget quarantined'); END;
+	CREATE TRIGGER IF NOT EXISTS retry_quarantine_work_insert BEFORE INSERT ON retry_work
+	WHEN EXISTS (SELECT 1 FROM retry_budget_quarantine WHERE budget_key = NEW.budget_key)
+	BEGIN SELECT RAISE(ABORT, 'retry budget quarantined'); END;
+	CREATE TRIGGER IF NOT EXISTS retry_quarantine_work_update BEFORE UPDATE ON retry_work
+	WHEN EXISTS (SELECT 1 FROM retry_budget_quarantine WHERE budget_key IN (OLD.budget_key, NEW.budget_key))
+	BEGIN SELECT RAISE(ABORT, 'retry budget quarantined'); END;
+	CREATE TRIGGER IF NOT EXISTS retry_quarantine_work_delete BEFORE DELETE ON retry_work
+	WHEN EXISTS (SELECT 1 FROM retry_budget_quarantine WHERE budget_key = OLD.budget_key)
+	BEGIN SELECT RAISE(ABORT, 'retry budget quarantined'); END;
+	CREATE TRIGGER IF NOT EXISTS retry_quarantine_marker_update BEFORE UPDATE ON retry_budget_quarantine
+	BEGIN SELECT RAISE(ABORT, 'retry quarantine is permanent'); END;
+	CREATE TRIGGER IF NOT EXISTS retry_quarantine_marker_delete BEFORE DELETE ON retry_budget_quarantine
+	BEGIN SELECT RAISE(ABORT, 'retry quarantine is permanent'); END`)
 	const selectQuarantine = db.prepare('SELECT 1 AS present FROM retry_budget_quarantine WHERE budget_key = ?')
 	const insertQuarantine = db.prepare('INSERT OR IGNORE INTO retry_budget_quarantine (budget_key) VALUES (?)')
 	const select = db.prepare('SELECT attempts FROM retry_budget WHERE budget_key = ?')

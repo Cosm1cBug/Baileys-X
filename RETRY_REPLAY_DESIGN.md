@@ -45,10 +45,14 @@ gates below are met and the end-to-end regression suite passes.
   transitions for a supplied bounded list of exact keys without altering counts
   or records. Callers must discover all aliases themselves. It is permanent in
   this adapter and does not implement migration, alias resolution, or release.
-  It is not a fence: old binaries and direct SQL can ignore it, and it cannot
-  revoke a permit already returned to a worker. Stop/fence all such writers and
-  in-flight sends before relying on it. Diagnostic reads may still expose records;
-  do not send based on them. Loss or deletion of quarantine evidence is undetectable.
+  SQLite triggers now prevent ordinary inserts, updates and deletes to quarantined
+  counter, token and work rows, and prevent ordinary update/delete of quarantine
+  markers, including for older writers sharing this database. This is not a full
+  old-writer fence: clients using other caches/databases or able to alter schema
+  can bypass it, not all auxiliary tables are guarded, and a permit already
+  returned to a worker cannot be revoked. Stop/fence all such writers and in-flight
+  sends before relying on it. Diagnostic reads may still expose records; do not
+  send based on them. Loss or deletion of all quarantine evidence is undetectable.
 - Define a protocol-supported replay horizon before any token pruning. Retain
   enough durable evidence that cleanup cannot reopen a consumed budget. Enforce
   both per-key and aggregate retry limits and bound token storage and queues.

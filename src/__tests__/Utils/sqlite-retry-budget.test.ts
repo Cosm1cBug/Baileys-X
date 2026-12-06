@@ -711,6 +711,47 @@ describe.each([
 		expect(b.get('not-yet-created')).toBeUndefined()
 	})
 
+	it('fences ordinary SQL writers from quarantined counters and work', () => {
+		const store = makeSQLiteRetryBudgetStore(first)
+		expect(store.apply('legacy', 5, 2, false)).toEqual({ accepted: true, count: 2 })
+		store.acceptWork('work', 5, 0, CONSERVATIVE_RETRY_TOKEN, 'ref', 5, 100, 'conservative')
+		store.quarantineKeys(['legacy', 'work', 'absent'])
+		expect(() =>
+			second.prepare('UPDATE retry_budget SET attempts = attempts + 1 WHERE budget_key = ?').run('legacy')
+		).toThrow('quarantined')
+		expect(() => second.prepare('DELETE FROM retry_budget WHERE budget_key = ?').run('legacy')).toThrow('quarantined')
+		expect(() => second.prepare('INSERT INTO retry_budget VALUES (?, ?)').run('absent', 1)).toThrow('quarantined')
+		expect(() =>
+			second.prepare('UPDATE retry_budget SET budget_key = ? WHERE budget_key = ?').run('legacy', 'work')
+		).toThrow('quarantined')
+		expect(() => second.prepare('DELETE FROM retry_budget_attempt WHERE budget_key = ?').run('work')).toThrow(
+			'quarantined'
+		)
+		expect(() =>
+			second.prepare('UPDATE retry_work SET status = ? WHERE budget_key = ?').run('cancelled', 'work')
+		).toThrow('quarantined')
+		expect(() => second.prepare('DELETE FROM retry_budget_quarantine WHERE budget_key = ?').run('legacy')).toThrow(
+			'permanent'
+		)
+		expect(store.get('legacy')).toBe(2)
+		expect(store.get('work')).toBe(1)
+	})
+
+	it('fences an older-style SQL counter writer in another process', async () => {
+		const store = makeSQLiteRetryBudgetStore(first)
+		expect(store.apply('legacy', 5, 2, false)).toEqual({ accepted: true, count: 2 })
+		store.quarantineKeys(['legacy'])
+		const worker = join(process.cwd(), 'test/fixtures/sqlite-retry-work-worker.mjs')
+		await expect(
+			promisify(execFile)(
+				process.execPath,
+				['--import', 'tsx', worker, join(dir, 'retry.db'), 'legacy-write', 'legacy'],
+				{ env: { ...process.env, RETRY_SQLITE_DRIVER: name } }
+			)
+		).rejects.toThrow('quarantined')
+		expect(makeSQLiteRetryBudgetStore(second).get('legacy')).toBe(2)
+	}, 30000)
+
 	it('persists quarantine across a worker process and adapter restart', async () => {
 		makeSQLiteRetryBudgetStore(first)
 		const worker = join(process.cwd(), 'test/fixtures/sqlite-retry-work-worker.mjs')

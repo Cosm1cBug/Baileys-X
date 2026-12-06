@@ -9,6 +9,12 @@ if (process.argv[3] === 'pin-alias') {
 	console.log(makeSQLiteRetryAliasEvidence(db, 5).pin({ pn: '111@s.whatsapp.net', lid: `${process.argv[4]}@lid` }))
 } else if (process.argv[3] === 'accept') {
 	console.log(store.acceptWork('shared-work', 3, 0, 'attempt', 'reference', 4, 100).status)
+} else if (process.argv[3] === 'legacy-write') {
+	// Models an older writer that knows only the counter table and ignores quarantine.
+	db.exec('BEGIN IMMEDIATE')
+	db.prepare('UPDATE retry_budget SET attempts = attempts + 1 WHERE budget_key = ?').run(process.argv[4])
+	db.exec('COMMIT')
+	console.log('updated')
 } else if (process.argv[3] === 'quarantine') {
 	store.quarantineKeys(['shared-work'])
 	console.log('quarantined')
