@@ -382,6 +382,8 @@ sock.ev.on('creds.update', saveCreds)
 > [!IMPORTANT]
 > `useMultiFileAuthState` is a utility function to help save the auth state in a single folder, this function serves as a good guide to help write auth & key states for SQL/no-SQL databases, which I would recommend in any production grade system.
 
+Existing malformed auth files now raise `AuthFileCorruptError` instead of silently initializing fresh credentials or treating keys as missing. Other filesystem read and delete errors propagate. Preserve the affected files and restore from a trusted backup if necessary; this implementation does not automatically recover a `.bak` file. A missing file is still treated as missing, so keep independent backups and do not share one auth folder across processes.
+
 On Node ≥ 22.5 you can instead keep everything in one SQLite file with
 zero extra dependencies (built-in `node:sqlite`, transactional writes):
 

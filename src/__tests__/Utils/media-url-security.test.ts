@@ -51,6 +51,39 @@ describe('untrusted media URLs', () => {
 		expect(fetch).toHaveBeenCalledTimes(1)
 	})
 
+	it('accepts only the explicitly trusted custom host without a direct path', async () => {
+		const fetch = jest.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 404 }))
+		await expect(
+			downloadContentFromMessage({ url: 'https://custom.example/media', mediaKey: Buffer.alloc(32) }, 'image', {
+				host: 'custom.example'
+			})
+		).rejects.toThrow('Failed to fetch stream')
+		expect(fetch.mock.calls[0]?.[0]).toBe('https://custom.example/media')
+		fetch.mockClear()
+		await expect(
+			downloadContentFromMessage(
+				{ url: 'https://custom.example.evil.test/media', mediaKey: Buffer.alloc(32) },
+				'image',
+				{ host: 'custom.example' }
+			)
+		).rejects.toThrow()
+		expect(fetch).not.toHaveBeenCalled()
+	})
+
+	it('does not follow a 304 location or construct an invalid Boom status', async () => {
+		const fetch = jest
+			.spyOn(globalThis, 'fetch')
+			.mockResolvedValue(new Response(null, { status: 304, headers: { location: '/elsewhere' } }))
+		await expect(
+			downloadEncryptedContent('https://mmg.whatsapp.net/media', {
+				cipherKey: Buffer.alloc(32),
+				iv: Buffer.alloc(16),
+				macKey: Buffer.alloc(32)
+			})
+		).rejects.toMatchObject({ output: { statusCode: 502 }, data: { status: 304 } })
+		expect(fetch).toHaveBeenCalledTimes(1)
+	})
+
 	it('strips credentials across permitted media-host redirects', async () => {
 		const fetch = jest
 			.spyOn(globalThis, 'fetch')

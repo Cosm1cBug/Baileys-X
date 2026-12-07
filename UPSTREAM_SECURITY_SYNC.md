@@ -21,6 +21,49 @@ changes is **not complete**.
 | Windows auth paths, GHSA-6v5f-rv4q-qmqr | Safe to port | Ported backslash escaping and sender-key group validation. Sanitization is not injective and does not defend an attacker who controls the auth directory itself or symlinks. Preserve existing atomic file writing. |
 | libsignal logging, GHSA-26m9-5cgg-jg63 | Safe to port | Raised libsignal minimum to 6.0.1 and ported upstream fallback redaction and regression test. Installed dependency lock resolves 6.0.1. |
 
+## 7.1.x security-relevant follow-ups reviewed
+
+- `4ac0017168090e028464c3aebdf1867db559b13f` fixes media and
+  preview behavior after 7.0.2. This branch now accepts an exact explicitly
+  configured custom HTTPS media host, follows only redirect statuses, and
+  rejects a 304 without treating it as a Boom status. For media ranges it
+  deliberately strips the caller's Range header and authenticates the full
+  encrypted object before returning selected bytes; upstream instead skips MAC
+  validation for partial downloads. Preview fetches have fixed page/image byte
+  limits and a stricter direct transport; proxies/dispatchers are not supported,
+  so upstream's optional proxy compatibility and connect-time trust assumptions
+  are not adopted. `3fff::/20` is already blocked. A non-Error thumbnail failure
+  now keeps the text preview. Our positive bounded timeout policy intentionally
+  differs from upstream timeout-zero behavior. Quoted charset decoding and broader
+  redirect compatibility remain interoperability differences to investigate.
+- `3b310f9d6287309b74338d7d6a23d71250d165a5` scopes device domain per
+  device; also ported 7.1.1's device-99 hosted/LID handling from the final tree.
+  Regression tests cover mixed hosted/plain devices and both identity domains.
+  This is addressing behavior, not authenticated evidence for retry migration.
+- `859beba855c47ab9f55884952a6958f7f77a5c3b` removes the WebSocket
+  `unexpected-response` listener that prevents `ws` aborting a non-101 upgrade.
+  Ported with a local HTTP regression; this intentionally removes forwarding
+  that event. No live WhatsApp connection was tested.
+- The 7.1.1 multi-file auth implementation distinguishes missing files from
+  corrupt content and read/delete I/O errors. Local reads now fail closed for
+  malformed/null records and malformed top-level credentials; I/O errors and
+  failed deletes propagate. Local atomic unique temporary-file writes and Windows
+  rename retries are retained. Unlike upstream, there is no `.bak` rotation,
+  automatic backup recovery or auth-directory enumeration; migration and stale
+  backup semantics must be assessed separately. Missing files still cannot prove
+  that state was never lost, and these checks are not a complete schema validator.
+- The public upstream advisory list also contains the older
+  GHSA-qvv5-jq5g-4cgg (self-only protocol message spoofing); this branch has a
+  self-only `fromMe` guard in `process-message.ts`. Its full attack surface and
+  all interacting 7.1.x changes still require dedicated adversarial review.
+- 7.1.1 replaces the Signal backend, Noise session and app-state sync with
+  monorepo/Rust components and changes auth migration, key locking, duplicate
+  decryption and skipped-key preservation. The relevant compatibility commits
+  (including `893e5348`, `d61eec8d`, and `a1ace047`) cannot be cherry-picked as
+  equivalent standalone fixes for this JS backend. Review cross-version session
+  fixtures, rollback, ownership, cryptographic verification and races before
+  adopting any part. Existing tests do not certify those architectures.
+
 ## 7.1.x review queue (not completed)
 
 | Module/change | Preliminary classification | Reason / next step |

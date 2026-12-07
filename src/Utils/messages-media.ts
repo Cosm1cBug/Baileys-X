@@ -595,7 +595,10 @@ export const getHttpStream = async (url: string | URL, options: HttpStreamOption
 
 	if (!response.ok) {
 		cancelResponseBody()
-		throw new Boom(`Failed to fetch stream from ${url}`, { statusCode: response.status, data: { url } })
+		throw new Boom(`Failed to fetch stream from ${url}`, {
+			statusCode: response.status >= 400 ? response.status : 502,
+			data: { url, status: response.status }
+		})
 	}
 
 	const declaredLength = Number(response.headers.get('content-length'))
@@ -800,7 +803,7 @@ export const isWhatsAppMediaHost = (host: string) => {
 	return hostname !== 'a.whatsapp.net' && hostname.endsWith('.whatsapp.net')
 }
 
-const parseTrustedMediaUrl = (url: string | null | undefined): URL | undefined => {
+const parseTrustedMediaUrl = (url: string | null | undefined, trustedHost?: string): URL | undefined => {
 	if (!url) return undefined
 	try {
 		const parsed = new URL(url)
@@ -809,7 +812,7 @@ const parseTrustedMediaUrl = (url: string | null | undefined): URL | undefined =
 			parsed.port ||
 			parsed.username ||
 			parsed.password ||
-			!isWhatsAppMediaHost(parsed.hostname)
+			(!isWhatsAppMediaHost(parsed.hostname) && parsed.host !== trustedHost)
 		)
 			return undefined
 		return parsed
@@ -824,7 +827,7 @@ export const downloadContentFromMessage = async (
 	opts: MediaDownloadOptions = {}
 ) => {
 	// Message-controlled URLs may not choose an arbitrary media host.
-	const trustedUrl = parseTrustedMediaUrl(url)
+	const trustedUrl = parseTrustedMediaUrl(url, opts.host)
 	const downloadUrl = directPath
 		? getUrlFromDirectPath(directPath, opts.host ?? trustedUrl?.host)
 		: trustedUrl?.toString()

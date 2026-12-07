@@ -99,6 +99,14 @@ describe('safe link preview transport', () => {
 		expect(requests).toHaveLength(0)
 	})
 
+	it('does not follow 304 responses even when they include Location', async () => {
+		replies.push({ status: 304, headers: { location: '/again' } })
+		await expect(safeLinkPreviewFetch('http://example.com/', { timeoutMs: 1000, maxBytes: 100 })).rejects.toThrow(
+			'HTTP status 304'
+		)
+		expect(requests).toHaveLength(1)
+	})
+
 	it('rejects redirects to a different or private host', async () => {
 		replies.push({ status: 302, headers: { location: 'http://127.0.0.1/secret' } })
 		await expect(safeLinkPreviewFetch('http://example.com/', { timeoutMs: 1000, maxBytes: 100 })).rejects.toThrow(

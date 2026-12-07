@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, readdir, readFile, rm, stat } from 'fs/promises'
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { useMultiFileAuthState } from '../../Utils/use-multi-file-auth-state'
@@ -12,6 +12,34 @@ describe('useMultiFileAuthState writes', () => {
 
 	afterEach(async () => {
 		await rm(folder, { recursive: true, force: true })
+	})
+
+	it.each(['{truncated', '', 'null', 'false', '0', '[]', '"bad"'])(
+		'fails closed on existing malformed credentials %j',
+		async invalid => {
+			await writeFile(join(folder, 'creds.json'), invalid)
+			await expect(useMultiFileAuthState(folder)).rejects.toThrow('Auth file is corrupt or unreadable')
+			expect(await readFile(join(folder, 'creds.json'), 'utf-8')).toBe(invalid)
+		}
+	)
+
+	it('does not interpret an unreadable key file as a missing key', async () => {
+		const { state } = await useMultiFileAuthState(folder)
+		await writeFile(join(folder, 'session-bad.json'), '{truncated')
+		await expect(state.keys.get('session', ['bad'])).rejects.toThrow('Auth file is corrupt or unreadable')
+		expect(await readFile(join(folder, 'session-bad.json'), 'utf-8')).toBe('{truncated')
+	})
+
+	it('preserves read I/O errors instead of reporting missing state', async () => {
+		const { state } = await useMultiFileAuthState(folder)
+		await mkdir(join(folder, 'session-bad.json'))
+		await expect(state.keys.get('session', ['bad'])).rejects.toMatchObject({ code: 'EISDIR' })
+	})
+
+	it('propagates deletion errors rather than reporting a successful key delete', async () => {
+		const { state } = await useMultiFileAuthState(folder)
+		await mkdir(join(folder, 'session-bad.json'))
+		await expect(state.keys.set({ session: { bad: null } })).rejects.toThrow()
 	})
 
 	it('escapes Windows and POSIX separators in key ids for writes, reads and deletes', async () => {

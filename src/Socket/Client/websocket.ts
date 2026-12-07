@@ -44,7 +44,9 @@ export class WebSocketClient extends AbstractSocketClient {
 
 		this.socket.setMaxListeners(0)
 
-		const events = ['close', 'error', 'upgrade', 'message', 'open', 'ping', 'pong', 'unexpected-response']
+		// Let ws handle non-101 upgrade responses: a listener for this event
+		// suppresses its normal error/close handling and can strand CONNECTING.
+		const events = ['close', 'error', 'upgrade', 'message', 'open', 'ping', 'pong']
 
 		for (const event of events) {
 			this.socket?.on(event, (...args: any[]) => this.emit(event, ...args))
