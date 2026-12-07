@@ -393,6 +393,10 @@ const sock = makeWASocket({ auth: state })
 sock.ev.on('creds.update', saveCreds)
 ```
 
+### Retry message lookup security
+
+If you provide `getMessage`, return message content **only for messages your account sent**. Check the stored message's `key.fromMe` and identity before returning it; do not return received messages for retry lookups. The callback returns content without provenance, so Baileys cannot verify that an application-provided result was sent by your account.
+
 ### Optional persistent retry budgets with better-sqlite3
 
 Retry budgets are separate from authentication state and temporary metadata caches. By default the retry cache is in memory with a TTL; limits can reset after a restart or eviction. To opt into durable, atomic retry-budget counters, install `better-sqlite3` and use an application-owned SQLite database:

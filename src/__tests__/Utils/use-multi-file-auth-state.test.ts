@@ -14,6 +14,17 @@ describe('useMultiFileAuthState writes', () => {
 		await rm(folder, { recursive: true, force: true })
 	})
 
+	it('escapes Windows and POSIX separators in key ids for writes, reads and deletes', async () => {
+		const { state } = await useMultiFileAuthState(folder)
+		const id = '..\\..\\outside/target:device'
+		const value = Buffer.from('sender-key')
+		await state.keys.set({ 'sender-key': { [id]: value } })
+		expect(await readdir(folder)).toEqual(['sender-key-..__..__outside__target-device.json'])
+		expect((await state.keys.get('sender-key', [id]))[id]).toEqual(value)
+		await state.keys.set({ 'sender-key': { [id]: null } })
+		expect(await readdir(folder)).toEqual([])
+	})
+
 	it('saveCreds leaves a parseable creds.json and no temp file behind', async () => {
 		const { saveCreds } = await useMultiFileAuthState(folder)
 		await saveCreds()
