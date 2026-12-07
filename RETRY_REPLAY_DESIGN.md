@@ -5,6 +5,10 @@ retry counter path; the SQLite `consumeOnce` primitive alone does not make retry
 receipts replay-safe. Do not connect it to socket receipt processing until the
 gates below are met and the end-to-end regression suite passes.
 
+The deployment-side inventory and fencing procedure is documented in
+[RETRY_MIGRATION_RUNBOOK.md](RETRY_MIGRATION_RUNBOOK.md). It is a checklist,
+not evidence that any deployment has completed it.
+
 ## Decisions
 
 - Derive attempt tokens deterministically from stable protocol evidence. The same
