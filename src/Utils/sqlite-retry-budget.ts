@@ -1,4 +1,5 @@
-import type { RetryBudgetReplayStore } from './retry-budget'
+import { retryAliasCandidate, type RetryAliasPair, retryAliasUserJid } from './retry-alias-candidate'
+import { retryBudgetKey, type RetryBudgetReplayStore } from './retry-budget'
 import {
 	CONSERVATIVE_RETRY_TOKEN,
 	type RetryWorkEvent,
@@ -356,6 +357,55 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): SQLit
 		return { key: row.budget_key, token: row.token, workRef: row.work_ref, state }
 	}
 
+	// Verifies each supplied v2 key against the pinned mapping in this transaction.
+	// It cannot prove that the list includes every historical key or external store.
+	const verifyMigrationSource = (target: string, source: string) => {
+		const encoded = source.slice('retry:v2:'.length)
+		let parts: unknown
+		try {
+			const bytes = Buffer.from(encoded, 'base64url')
+			if (bytes.toString('base64url') !== encoded) throw new Error('Invalid encoding')
+			parts = JSON.parse(bytes.toString('utf8'))
+		} catch {
+			throw new Error('Invalid retry migration source identity')
+		}
+
+		if (!Array.isArray(parts) || parts.length !== 4) throw new Error('Invalid retry migration source identity')
+		const [direction, chat, messageId, participant] = parts
+		if (
+			(direction !== 'incoming' && direction !== 'outgoing') ||
+			typeof chat !== 'string' ||
+			!chat ||
+			typeof messageId !== 'string' ||
+			!messageId ||
+			Buffer.byteLength(messageId) > 512 ||
+			typeof participant !== 'string' ||
+			!participant ||
+			retryBudgetKey({ direction, chat, messageId, participant }) !== source
+		)
+			throw new Error('Invalid retry migration source identity')
+
+		const findPn = db.prepare('SELECT pn, lid FROM retry_alias_evidence WHERE pn = ?')
+		const findLid = db.prepare('SELECT pn, lid FROM retry_alias_evidence WHERE lid = ?')
+		const resolve = (jid: string) => {
+			const base = retryAliasUserJid(jid)
+			const pair = (findPn.get(base) ?? findLid.get(base)) as RetryAliasPair | undefined
+			if (!pair || typeof pair.pn !== 'string' || typeof pair.lid !== 'string')
+				throw new Error('Retry alias mapping missing')
+			const forward = findPn.get(pair.pn) as RetryAliasPair | undefined
+			const reverse = findLid.get(pair.lid) as RetryAliasPair | undefined
+			if (forward?.pn !== pair.pn || forward.lid !== pair.lid || reverse?.pn !== pair.pn || reverse.lid !== pair.lid)
+				throw new Error('Contradictory retry alias mapping')
+			return retryAliasCandidate(jid, pair).replace(/:0@/, '@')
+		}
+
+		const canonicalChat =
+			/^\d+(?:-\d+)?@g\.us$/.test(chat) && Buffer.byteLength(chat) <= 256 ? chat : retryAliasUserJid(resolve(chat))
+		const canonicalParticipant = resolve(participant)
+		const derived = `retry:canonical:v1:${Buffer.from(JSON.stringify([direction, canonicalChat, messageId, canonicalParticipant])).toString('base64url')}`
+		if (derived !== target) throw new Error('Retry migration source does not match target')
+	}
+
 	const validateWorkEvidence = (key: string, total: number) => {
 		const row = workCount.get(key) as { total?: unknown } | undefined
 		if (typeof row?.total !== 'number' || !Number.isSafeInteger(row.total) || row.total < 0 || row.total !== total) {
@@ -382,6 +432,8 @@ export function makeSQLiteRetryBudgetStore(db: RetryBudgetSQLiteDatabase): SQLit
 			const manifest = JSON.stringify(ordered)
 			db.exec('BEGIN IMMEDIATE')
 			try {
+				validateEvidence(target, read(target))
+				for (const source of ordered) verifyMigrationSource(target, source)
 				const existing = selectMigration.get(target) as { manifest?: unknown; attempts?: unknown } | undefined
 				if (existing) {
 					if (

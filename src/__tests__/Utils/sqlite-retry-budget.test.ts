@@ -728,6 +728,54 @@ describe.each([
 		).toThrow()
 	})
 
+	it('independently checks every listed source against the pinned target identity', () => {
+		const registry = makeSQLiteRetryAliasEvidence(first, 5)
+		registry.pin({ pn: '111@s.whatsapp.net', lid: '999@lid' })
+		registry.pin({ pn: '222@s.whatsapp.net', lid: '888@lid' })
+		const identity = { chat: '123@g.us', participant: '999:2@lid', messageId: 'id', direction: 'outgoing' as const }
+		const target = registry.canonicalKey(identity)
+		const good = retryBudgetKey({ ...identity, participant: '111:2@s.whatsapp.net' })
+		const wrong = [
+			retryBudgetKey({ ...identity, messageId: 'other' }),
+			retryBudgetKey({ ...identity, direction: 'incoming' }),
+			retryBudgetKey({ ...identity, participant: '999:3@lid' }),
+			retryBudgetKey({ ...identity, participant: '888:2@lid' }),
+			retryBudgetKey({ ...identity, chat: '124@g.us' })
+		]
+		const store = makeSQLiteRetryBudgetStore(first)
+		for (const key of [good, ...wrong]) expect(store.apply(key, 10, 0, false)).toEqual({ accepted: true, count: 0 })
+		for (const key of wrong) {
+			expect(() => store.migrateCounterAliases(target, [good, key])).toThrow('does not match target')
+			expect(store.get(target)).toBeUndefined()
+			expect(store.apply(good, 10, 0, false)).toEqual({ accepted: true, count: 0 })
+		}
+
+		expect(() => store.migrateCounterAliases(target, ['retry:v2:bad'])).toThrow(
+			'Invalid retry migration source identity'
+		)
+		expect(store.migrateCounterAliases(target, [good])).toEqual({ status: 'migrated', count: 0 })
+	})
+
+	it('checks direct-chat aliases and primary devices while preserving hosted domains', () => {
+		const registry = makeSQLiteRetryAliasEvidence(first, 5)
+		registry.pin({ pn: '111@s.whatsapp.net', lid: '999@lid' })
+		registry.pin({ pn: '222@hosted', lid: '888@hosted.lid' })
+		const identity = {
+			chat: '999:4@lid',
+			participant: '888:0@hosted.lid',
+			messageId: 'id',
+			direction: 'outgoing' as const
+		}
+		const target = registry.canonicalKey(identity)
+		const source = retryBudgetKey({ ...identity, chat: '111:17@s.whatsapp.net', participant: '222@hosted' })
+		const wrongDomain = retryBudgetKey({ ...identity, participant: '999@lid' })
+		const store = makeSQLiteRetryBudgetStore(first)
+		expect(store.apply(source, 10, 1, false)).toEqual({ accepted: true, count: 1 })
+		expect(store.apply(wrongDomain, 10, 1, false)).toEqual({ accepted: true, count: 1 })
+		expect(() => store.migrateCounterAliases(target, [wrongDomain])).toThrow('does not match target')
+		expect(store.migrateCounterAliases(target, [source])).toEqual({ status: 'migrated', count: 1 })
+	})
+
 	it('allows one conservative retry after migrating explicit zero counts', async () => {
 		const registry = makeSQLiteRetryAliasEvidence(first, 5)
 		registry.pin({ pn: '111@s.whatsapp.net', lid: '999@lid' })
@@ -913,6 +961,39 @@ describe.each([
 		expect(() => store.migrateCounterAliases(otherTarget, [tokenized])).toThrow('manual reconciliation')
 		expect(store.get(otherTarget)).toBeUndefined()
 	})
+
+	it.each(['pending', 'attempted', 'succeeded', 'failed', 'unknown', 'cancelled'] as const)(
+		'fails closed without changing %s historical work',
+		status => {
+			const registry = makeSQLiteRetryAliasEvidence(first, 5)
+			registry.pin({ pn: '111@s.whatsapp.net', lid: '999@lid' })
+			const identity = {
+				chat: '123@g.us',
+				participant: '111@s.whatsapp.net',
+				messageId: 'id',
+				direction: 'outgoing' as const
+			}
+			const source = retryBudgetKey(identity)
+			const target = registry.canonicalKey({ ...identity, participant: '999@lid' })
+			const store = makeSQLiteRetryBudgetStore(first)
+			store.acceptWork(source, 10, 0, 'token', 'ref', 5, 100)
+			if (status === 'cancelled') store.transitionWork(source, 'token', { type: 'cancel' })
+			else if (status !== 'pending') {
+				store.transitionWork(source, 'token', { type: 'claim', owner: 'owner' })
+				if (status === 'unknown')
+					store.transitionWork(source, 'token', { type: 'classify-unknown-after-fence', owner: 'owner' })
+				else if (status === 'succeeded' || status === 'failed')
+					store.transitionWork(source, 'token', { type: 'finish', owner: 'owner', outcome: status })
+			}
+
+			const before = store.getWork(source, 'token')
+			expect(before?.state.status).toBe(status)
+			expect(() => store.migrateCounterAliases(target, [source])).toThrow('manual reconciliation')
+			expect(store.get(target)).toBeUndefined()
+			expect(store.getWork(source, 'token')).toEqual(before)
+			expect(store.get(source)).toBe(1)
+		}
+	)
 
 	it('atomically quarantines known aliases without changing their history', () => {
 		const a = makeSQLiteRetryBudgetStore(first)

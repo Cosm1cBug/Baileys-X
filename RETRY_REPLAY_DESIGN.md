@@ -63,10 +63,12 @@ gates below are met and the end-to-end regression suite passes.
   Repeating the same manifest checks the retained evidence and is idempotent.
   Missing counters, tokenized/work histories, pre-existing targets and conflicting
   manifests fail closed. SQLite triggers fence ordinary same-database old writes,
-  and crash tests cover before/after commit. The caller must independently verify
-  the target, all aliases and source provenance, stop writers using other stores,
-  and fence in-flight sends. This API neither discovers aliases nor proves their
-  relationship to the target, and does not migrate caches, legacy-only keys,
+  and crash tests cover before/after commit. Each listed v2 source is decoded and
+  re-derived against the pinned registry in the same transaction, rejecting a
+  mismatch with the supplied target. This verifies membership, not completeness
+  or mapping provenance. The caller must independently verify all aliases and
+  source provenance, stop writers using other stores, and fence in-flight sends.
+  This API does not discover aliases or migrate caches, legacy-only keys,
   old work, or pre-marker work/registry state. Manifests and source tombstones
   remain indefinitely and lack a separate aggregate cap. It is not wired to
   socket admission and is not a complete production migration.
