@@ -46,7 +46,7 @@ export async function safeLinkPreviewFetch(
 		const remaining = deadline - performance.now()
 		if (remaining <= 0) throw new Error('Link preview timed out')
 		const response = await requestResource(current, requestHeaders, remaining, maxBytes)
-		if (response.status >= 300 && response.status < 400) {
+		if ([301, 302, 303, 307, 308].includes(response.status)) {
 			if (!response.location || hop === MAX_REDIRECTS) throw new Error('Invalid link preview redirect')
 			const next = new URL(response.location, current)
 			const from = current.hostname

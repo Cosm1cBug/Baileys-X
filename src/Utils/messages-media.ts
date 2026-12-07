@@ -519,6 +519,8 @@ export type HttpStreamOptions = RequestInit & {
 	maxContentLength?: number
 	/** Time to wait for response headers in ms (the body itself is not timed). 0 / `Infinity` disables. */
 	timeoutMs?: number
+	/** Restrict redirect targets for untrusted media URLs. */
+	isAllowedRedirect?: (url: URL) => boolean
 }
 
 export const getHttpStream = async (url: string | URL, options: HttpStreamOptions = {}) => {
@@ -526,6 +528,7 @@ export const getHttpStream = async (url: string | URL, options: HttpStreamOption
 		timeoutMs = DEFAULT_HTTP_FETCH_TIMEOUT_MS,
 		maxContentLength = DEFAULT_HTTP_MAX_CONTENT_LENGTH_BYTES,
 		signal: callerSignal,
+		isAllowedRedirect,
 		...fetchOptions
 	} = options
 
@@ -548,12 +551,32 @@ export const getHttpStream = async (url: string | URL, options: HttpStreamOption
 
 	let response: Response
 	try {
-		response = await fetch(url.toString(), {
-			...fetchOptions,
-			method: 'GET',
-			headers: fetchOptions.headers as HeadersInit,
-			signal: controller.signal
-		})
+		let current = new URL(url.toString())
+		const initialOrigin = current.origin
+		for (let redirects = 0; ; redirects++) {
+			const headers = new Headers(fetchOptions.headers)
+			if (current.origin !== initialOrigin) {
+				headers.delete('authorization')
+				headers.delete('cookie')
+				headers.delete('proxy-authorization')
+			}
+
+			response = await fetch(current.toString(), {
+				...fetchOptions,
+				method: 'GET',
+				headers,
+				signal: controller.signal,
+				redirect: isAllowedRedirect ? 'manual' : fetchOptions.redirect
+			})
+			const location = response.headers.get('location')
+			if (!isAllowedRedirect || ![301, 302, 303, 307, 308].includes(response.status) || !location) break
+			if (response.body instanceof Readable) response.body.destroy()
+			else if (response.body) void response.body.cancel().catch(() => {})
+			const next = new URL(location, current)
+			if (redirects >= 5 || !isAllowedRedirect(next))
+				throw new Boom('Media redirect is not allowed', { statusCode: 400 })
+			current = next
+		}
 	} finally {
 		if (timeout) clearTimeout(timeout)
 		callerSignal?.removeEventListener('abort', onCallerAbort)
@@ -572,7 +595,10 @@ export const getHttpStream = async (url: string | URL, options: HttpStreamOption
 
 	if (!response.ok) {
 		cancelResponseBody()
-		throw new Boom(`Failed to fetch stream from ${url}`, { statusCode: response.status, data: { url } })
+		throw new Boom(`Failed to fetch stream from ${url}`, {
+			statusCode: response.status >= 400 ? response.status : 502,
+			data: { url, status: response.status }
+		})
 	}
 
 	const declaredLength = Number(response.headers.get('content-length'))
@@ -754,13 +780,42 @@ export type MediaDownloadOptions = {
 	verifiedMediaTimeoutMs?: number
 }
 
-export const getUrlFromDirectPath = (directPath: string, host: string = DEF_MEDIA_HOST) =>
-	`https://${host}${directPath}`
+export const getUrlFromDirectPath = (directPath: string, host: string = DEF_MEDIA_HOST) => {
+	if (typeof directPath !== 'string' || !directPath.startsWith('/') || directPath.startsWith('//')) {
+		throw new Boom('Invalid media directPath', { statusCode: 400 })
+	}
 
-const extractHost = (url: string | null | undefined): string | undefined => {
+	const url = `https://${host}${directPath}`
+	try {
+		const parsed = new URL(url)
+		const expected = new URL(`https://${host}`)
+		if (parsed.protocol !== 'https:' || parsed.host !== expected.host || parsed.username || parsed.password)
+			throw new Error()
+	} catch {
+		throw new Boom('Invalid media URL', { statusCode: 400 })
+	}
+
+	return url
+}
+
+export const isWhatsAppMediaHost = (host: string) => {
+	const hostname = host.toLowerCase()
+	return hostname !== 'a.whatsapp.net' && hostname.endsWith('.whatsapp.net')
+}
+
+const parseTrustedMediaUrl = (url: string | null | undefined, trustedHost?: string): URL | undefined => {
 	if (!url) return undefined
 	try {
-		return new URL(url).host
+		const parsed = new URL(url)
+		if (
+			parsed.protocol !== 'https:' ||
+			parsed.port ||
+			parsed.username ||
+			parsed.password ||
+			(!isWhatsAppMediaHost(parsed.hostname) && parsed.host !== trustedHost)
+		)
+			return undefined
+		return parsed
 	} catch {
 		return undefined
 	}
@@ -771,11 +826,11 @@ export const downloadContentFromMessage = async (
 	type: MediaType,
 	opts: MediaDownloadOptions = {}
 ) => {
-	// Fallback host: explicit opt > host parsed from `url` > DEF_MEDIA_HOST.
-	// Lets us honor a non-default host carried by the proto without forcing callers to thread it through.
-	const urlHost = extractHost(url)
-	const fallbackHost = opts.host ?? (urlHost !== 'a.whatsapp.net' ? urlHost : DEF_MEDIA_HOST)
-	const downloadUrl = directPath ? getUrlFromDirectPath(directPath, fallbackHost) : url
+	// Message-controlled URLs may not choose an arbitrary media host.
+	const trustedUrl = parseTrustedMediaUrl(url, opts.host)
+	const downloadUrl = directPath
+		? getUrlFromDirectPath(directPath, opts.host ?? trustedUrl?.host)
+		: trustedUrl?.toString()
 	if (!downloadUrl) {
 		throw new Boom('No valid media URL or directPath present in message', { statusCode: 400 })
 	}
@@ -799,7 +854,16 @@ export const downloadEncryptedContent = async (
 	// A partial ciphertext response cannot authenticate the entire object.
 	headers.delete('range')
 	headers.set('Origin', DEFAULT_ORIGIN)
-	const source = await getHttpStream(downloadUrl, { ...options, headers })
+	const initialHost = new URL(downloadUrl).host
+	const source = await getHttpStream(downloadUrl, {
+		...options,
+		headers,
+		isAllowedRedirect: next =>
+			next.protocol === 'https:' &&
+			!next.username &&
+			!next.password &&
+			(next.host === initialHost || (!next.port && isWhatsAppMediaHost(next.hostname)))
+	})
 	try {
 		return verifiedMediaDownload(source, keys, {
 			startByte,

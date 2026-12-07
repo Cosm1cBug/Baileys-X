@@ -31,9 +31,18 @@ export type PossiblyExtendedCacheStore = CacheStore & {
 
 export type PatchedMessageWithRecipientJID = proto.IMessage & { recipientJid?: string }
 
+export type NoiseCertificateRoot = {
+	/** 32-byte Curve25519 public key that signs the intermediate certificate */
+	publicKey: Uint8Array
+	/** Serial of the root, which the intermediate names as its issuer. Defaults to 0. */
+	serial?: number
+}
+
 export type SocketConfig = {
 	/** the WS url to connect to WA */
 	waWebSocketUrl: string | URL
+	/** Overrides WhatsApp's pinned root; only for a trusted mock or test server. */
+	noiseCertificateRoot?: NoiseCertificateRoot
 	/** Fails the connection if the socket times out in this interval */
 	connectTimeoutMs: number
 	/**

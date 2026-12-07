@@ -73,8 +73,8 @@ export const getUrlInfo = async (
 				const thumbnail = (await extractImageThumb(imageData.body, opts.thumbnailWidth)).buffer
 				urlInfo.jpegThumbnail = thumbnail.length ? thumbnail : undefined
 			}
-		} catch (error: any) {
-			opts.logger?.debug({ err: error.stack }, 'error in generating thumbnail')
+		} catch (error: unknown) {
+			opts.logger?.debug({ err: error instanceof Error ? error.stack : error }, 'error in generating thumbnail')
 		}
 	}
 

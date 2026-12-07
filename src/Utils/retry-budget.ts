@@ -19,6 +19,27 @@ export type RetryBudgetAtomicStore = {
 	legacyDeadline?(windowMs: number): number | Promise<number>
 }
 
+/**
+ * Optional building block for atomically recording an attempt token with a budget
+ * increment. Callers must establish that the token uniquely identifies a retry
+ * attempt for this key; this interface does not define protocol semantics.
+ * Only accepted attempts are recorded, before any network operation. A failure
+ * after commit will not permit the same token to consume or send again. Older
+ * counters have no token history; stores must specify whether ordinary consume
+ * is blocked once attempt mode is active. Older writers may ignore this policy.
+ * SQLite stores tokens verbatim; do not include secrets or sensitive payloads.
+ */
+export type RetryBudgetReplayStore = RetryBudgetAtomicStore & {
+	consumeOnce(
+		key: string,
+		limit: number,
+		initial: number,
+		token: string
+	):
+		| { status: 'accepted' | 'duplicate' | 'exhausted'; count: number }
+		| Promise<{ status: 'accepted' | 'duplicate' | 'exhausted'; count: number }>
+}
+
 /** Unambiguous, versioned encoding; null participant is distinct from every string. */
 export function retryBudgetKey(identity: RetryBudgetIdentity): string {
 	const { chat, messageId, participant, direction } = identity
@@ -88,6 +109,24 @@ export class RetryBudget {
 		// legacy initializer. The atomic store rechecks after this async lookup.
 		const initial = existing === undefined ? await this.readCount(key, identity) : 0
 		return this.atomicStore!.apply(key, this.limit, initial, consume)
+	}
+
+	/**
+	 * Atomically consume one caller-identified attempt using the same v2/legacy
+	 * initializer as the ordinary budget path. Never falls back to a non-atomic cache.
+	 */
+	async consumeOnce(
+		identity: RetryBudgetIdentity,
+		token: string
+	): Promise<{ status: 'accepted' | 'duplicate' | 'exhausted'; count: number }> {
+		const key = retryBudgetKey(identity)
+		return this.locks.mutex(key, async () => {
+			const store = this.atomicStore as Partial<RetryBudgetReplayStore> | undefined
+			if (!store || typeof store.consumeOnce !== 'function') throw new Error('Atomic retry attempt store required')
+			const existing = await store.get!(key)
+			const initial = existing === undefined ? await this.readCount(key, identity) : 0
+			return store.consumeOnce(key, this.limit, initial, token)
+		})
 	}
 
 	/** Inspect without consuming; a legacy count may be persisted on first read. */

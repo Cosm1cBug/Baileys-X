@@ -54,6 +54,23 @@ describe('link preview guarded fetch integration', () => {
 		expect(thumbnail).not.toHaveBeenCalled()
 	})
 
+	it('retains text when thumbnail generation rejects with a non-Error', async () => {
+		fetchPreview.mockResolvedValueOnce({
+			url: 'https://example.com/',
+			headers: { 'content-type': 'text/html' },
+			body: Buffer.from('<title>Example</title><meta property="og:image" content="https://images.example.com/a.jpg">')
+		})
+		fetchPreview.mockRejectedValueOnce(null)
+		const debug = jest.fn()
+		const result = await getUrlInfo('https://example.com/', {
+			thumbnailWidth: 192,
+			fetchOpts: { timeout: 3000 },
+			logger: { debug } as never
+		})
+		expect(result?.title).toBe('Example')
+		expect(debug).toHaveBeenCalled()
+	})
+
 	it('rejects unsupported proxy mode rather than bypassing the guard', async () => {
 		await expect(
 			getUrlInfo('https://example.com/', {

@@ -22,6 +22,32 @@ import { SenderKeyRecord } from './Group/sender-key-record'
 import { GroupCipher, GroupSessionBuilder, SenderKeyDistributionMessage } from './Group'
 import { LIDMappingStore } from './lid-mapping'
 
+// Defense in depth for installations still resolving libsignal 6.0.0, where
+// util.inspect can otherwise expose ratchet key material in session logs.
+const redactLibsignalSessionEntries = () => {
+	const inspectSymbol = Symbol.for('nodejs.util.inspect.custom')
+	let entryPrototype: object | null | undefined
+	try {
+		entryPrototype = Object.getPrototypeOf((libsignal.SessionRecord as any).createEntry())
+	} catch {
+		return
+	}
+
+	if (entryPrototype && !Object.prototype.hasOwnProperty.call(entryPrototype, inspectSymbol)) {
+		Object.defineProperty(entryPrototype, inspectSymbol, {
+			value(this: { toString(): string }) {
+				return this.toString()
+			},
+			configurable: true,
+			writable: true
+		})
+	}
+}
+
+redactLibsignalSessionEntries()
+
+const SENDER_KEY_GROUP_ID = /^(?:\d+(?:-\d+)?@g\.us|(?:status|\d+)@broadcast)$/
+
 /** Extract identity key from PreKeyWhisperMessage for identity change detection */
 function extractIdentityFromPkmsg(ciphertext: Uint8Array): Uint8Array | undefined {
 	try {
@@ -88,6 +114,10 @@ export function makeLibSignalRepository(
 			const builder = new GroupSessionBuilder(storage)
 			if (!item.groupId) {
 				throw new Error('Group ID is required for sender key distribution message')
+			}
+
+			if (!SENDER_KEY_GROUP_ID.test(item.groupId)) {
+				throw new Error('Invalid group ID in sender key distribution message')
 			}
 
 			const senderName = jidToSignalSenderKeyName(item.groupId, authorJid)

@@ -7,6 +7,17 @@ import type { AuthenticationCreds, AuthenticationState, SignalDataTypeMap } from
 import { initAuthCreds } from './auth-utils'
 import { BufferJSON } from './generics'
 
+/** An existing auth file could not be parsed; never treat it as missing. */
+export class AuthFileCorruptError extends Error {
+	constructor(
+		public readonly path: string,
+		public readonly cause: unknown
+	) {
+		super(`Auth file is corrupt or unreadable: ${path}`)
+		this.name = 'AuthFileCorruptError'
+	}
+}
+
 // We need to lock files due to the fact that we are using async functions to read and write files
 // https://github.com/WhiskeySockets/Baileys/issues/794
 // https://github.com/nodejs/node/issues/26338
@@ -80,37 +91,41 @@ export const useMultiFileAuthState = async (
 	}
 
 	const readData = async (file: string) => {
+		const filePath = join(folder, fixFileName(file)!)
+		const release = await getFileLock(filePath).acquire()
 		try {
-			const filePath = join(folder, fixFileName(file)!)
-			const mutex = getFileLock(filePath)
+			let data: string
+			try {
+				data = await readFile(filePath, { encoding: 'utf-8' })
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return null
+				throw error
+			}
 
-			return await mutex.acquire().then(async release => {
-				try {
-					const data = await readFile(filePath, { encoding: 'utf-8' })
-					return JSON.parse(data, BufferJSON.reviver)
-				} finally {
-					release()
-				}
-			})
-		} catch (error) {
-			return null
+			try {
+				const parsed = JSON.parse(data, BufferJSON.reviver)
+				if (parsed === null || parsed === undefined) throw new Error('Empty auth record')
+				return parsed
+			} catch (error) {
+				throw new AuthFileCorruptError(filePath, error)
+			}
+		} finally {
+			release()
 		}
 	}
 
 	const removeData = async (file: string) => {
-		try {
-			const filePath = join(folder, fixFileName(file)!)
-			const mutex = getFileLock(filePath)
-
-			return mutex.acquire().then(async release => {
-				try {
-					await unlink(filePath)
-				} catch {
-				} finally {
-					release()
-				}
-			})
-		} catch {}
+		const filePath = join(folder, fixFileName(file)!)
+		const mutex = getFileLock(filePath)
+		return mutex.acquire().then(async release => {
+			try {
+				await unlink(filePath)
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
+			} finally {
+				release()
+			}
+		})
 	}
 
 	const folderInfo = await stat(folder).catch(() => {})
@@ -124,9 +139,15 @@ export const useMultiFileAuthState = async (
 		await mkdir(folder, { recursive: true })
 	}
 
-	const fixFileName = (file?: string) => file?.replace(/\//g, '__')?.replace(/:/g, '-')
+	// Both separators must be escaped, including on Windows.
+	const fixFileName = (file?: string) => file?.replace(/\//g, '__')?.replace(/\\/g, '__')?.replace(/:/g, '-')
 
-	const creds: AuthenticationCreds = (await readData('creds.json')) || initAuthCreds()
+	const storedCreds: unknown = await readData('creds.json')
+	if (storedCreds !== null && (typeof storedCreds !== 'object' || Array.isArray(storedCreds))) {
+		throw new AuthFileCorruptError(join(folder, 'creds.json'), new Error('Invalid credentials record'))
+	}
+
+	const creds: AuthenticationCreds = storedCreds === null ? initAuthCreds() : (storedCreds as AuthenticationCreds)
 
 	return {
 		state: {
